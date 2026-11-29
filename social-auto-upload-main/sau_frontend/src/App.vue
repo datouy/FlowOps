@@ -1,4 +1,15 @@
 <template>
+  <div
+    v-if="!accessReady && !accessDialog && !passwordDialog"
+    class="boot-screen"
+    role="status"
+    aria-live="polite"
+  >
+    <div class="boot-mark" aria-hidden="true">云</div>
+    <strong>正在载入云策工作台</strong>
+    <p>正在检查本机服务与登录状态…</p>
+  </div>
+
   <div v-if="accessReady" class="main-layout">
     <button
       v-if="isMobile && mobileNavOpen"
@@ -105,9 +116,9 @@
           </button>
         </header>
         <el-main class="main-content">
-          <div class="content-frame">
+          <div class="content-frame" :class="{ 'content-frame--wide': route.name === 'Settings' }">
             <router-view v-slot="{ Component, route: viewRoute }">
-              <KeepAlive>
+              <KeepAlive :max="4">
                 <component :is="Component" :key="viewRoute.name || viewRoute.path" />
               </KeepAlive>
             </router-view>
@@ -364,8 +375,8 @@ function openComposer() {
 
 async function verifyAccess() {
   try {
-    await http.get('/auth/check', null, { silent: true })
-    const response = await http.get('/api/v2/session', null, { silent: true })
+    await http.get('/auth/check', null, { silent: true, timeout: 8000 })
+    const response = await http.get('/api/v2/session', null, { silent: true, timeout: 8000 })
     const identity = response.data || {}
     userStore.setSession(identity)
     if (identity.mustChangePassword) {
@@ -625,6 +636,35 @@ body,
 .app-shell {
   height: 100dvh;
   min-height: 100%;
+}
+
+.boot-screen {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  min-height: 100dvh;
+  gap: 10px;
+  color: $text-primary;
+  background: $bg-color-page;
+}
+
+.boot-screen p {
+  color: $text-secondary;
+  font-size: 13px;
+}
+
+.boot-mark {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  margin-bottom: 4px;
+  color: #fff9f3;
+  background: $primary-color;
+  border-radius: 12px;
+  font-size: 20px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(166, 75, 42, 0.2);
 }
 
 .app-shell {
@@ -925,6 +965,11 @@ body,
   width: min(100%, 1536px);
   min-height: 100%;
   margin: 0 auto;
+}
+
+.content-frame--wide {
+  width: 100%;
+  max-width: none;
 }
 
 .mobile-bar {

@@ -143,6 +143,68 @@ def _heartbeat(
             conn.close()
 
 
+def _pid_alive(pid: int) -> bool:
+    """进程是否还活着（跨平台，失败时按「活着」处理，宁可不误清）。"""
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return True
+
+
+def release_stale_leases(max_idle_seconds: float = 120.0) -> int:
+    """释放「持有者已死 / 心跳早已停止」的残留租约。
+
+    进程被强杀/崩溃后，租约行不会自己释放：``lease_until`` 仍是未来时间，
+    后面的发送会一直等它到期，用户看到的就是「账号正被其他任务占用」。
+    判定两条任一成立即清：owner 里的 PID 已不存在；或心跳早于阈值。
+    """
+    cutoff = time.time() - max(30.0, float(max_idle_seconds))
+    conn = _connect()
+    released = 0
+    try:
+        rows = conn.execute(
+            """SELECT account_key, holder_token, owner, heartbeat_at
+                 FROM account_leases
+                WHERE COALESCE(holder_token,'')<>''"""
+        ).fetchall()
+        for row in rows:
+            owner = str(row["owner"] or "")
+            try:
+                pid = int(owner.split(":", 1)[0])
+            except (TypeError, ValueError):
+                pid = 0
+            idle = float(row["heartbeat_at"] or 0) < cutoff
+            if idle or (pid and not _pid_alive(pid)):
+                conn.execute(
+                    """UPDATE account_leases
+                          SET holder_token='', owner='', lease_until=0
+                        WHERE account_key=? AND holder_token=?""",
+                    (row["account_key"], row["holder_token"]),
+                )
+                released += 1
+        conn.commit()
+        return released
+    except sqlite3.Error:
+        return released
+    finally:
+        conn.close()
+
+
 def _release(key: str, token: str) -> None:
     conn = _connect()
     try:

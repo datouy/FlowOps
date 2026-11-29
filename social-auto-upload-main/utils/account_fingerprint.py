@@ -238,6 +238,16 @@ def fingerprint_for_storage(cookie_path: str | Path) -> dict[str, Any] | None:
         payload = json.loads(Path(cookie_path).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         payload = {}
+    if not isinstance(payload, dict) or not payload.get("origins"):
+        # Credentials are normally encrypted at rest.  Without decrypting here,
+        # a missing fingerprint sidecar used to create a brand-new device and
+        # invalidate the just-scanned Channels session during login re-check.
+        try:
+            from utils.credential_crypto import read_storage_state
+
+            payload = read_storage_state(cookie_path) or payload
+        except Exception:
+            pass
     stored_device_id = ""
     for origin in payload.get("origins", []):
         for item in origin.get("localStorage", []):

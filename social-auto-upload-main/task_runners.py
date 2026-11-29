@@ -160,14 +160,78 @@ def run_dm_reply(params, progress, cancelled):
     if cancelled():
         raise task_jobs.TaskCancelled()
     progress(10, "正在发送私信")
-    result = dm_ops._manual_reply_payload(
+    outbound_id = int(params.get("outboundMessageId") or 0)
+    if outbound_id:
+        result = dm_ops._deliver_prepared_outbound(outbound_id)
+    else:
+        # Compatibility for tasks queued before the idempotent outbox change.
+        result = dm_ops._manual_reply_payload(
+            int(params.get("contactId") or 0),
+            str(params.get("text") or ""),
+            guard=False,
+        )
+    if cancelled():
+        raise task_jobs.TaskCancelled()
+    progress(95, "私信发送完成")
+    return result
+
+
+def _outbound_id_of(task: dict) -> int:
+    import json
+
+    try:
+        params = json.loads(task.get("params_json") or "{}")
+    except (TypeError, ValueError):
+        return 0
+    try:
+        return int(params.get("outboundMessageId") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+@task_jobs.terminal_hook("dm.reply")
+def _dm_reply_terminal(task, terminal_status, error):
+    """私信任务终态：失败时把仍停在 pending 的消息标 failed。
+
+    否则前端永远显示「发送中」——deliveryText('pending') === '发送中'。
+    """
+    if terminal_status == "success":
+        return
+    out_id = _outbound_id_of(task)
+    if out_id <= 0:
+        return
+    import dm_ops
+
+    dm_ops.mark_outbound_failed(out_id, error or "私信发送任务未完成")
+
+
+@task_jobs.terminal_hook("dm.media")
+def _dm_media_terminal(task, terminal_status, error):
+    if terminal_status == "success":
+        return
+    out_id = _outbound_id_of(task)
+    if out_id <= 0:
+        return
+    import dm_ops
+
+    dm_ops.mark_outbound_failed(out_id, error or "私信媒体发送任务未完成")
+
+
+@task_jobs.runner("dm.media")
+def run_dm_media(params, progress, cancelled):
+    import dm_ops
+
+    if cancelled():
+        raise task_jobs.TaskCancelled()
+    progress(10, "正在发送私信媒体")
+    result = dm_ops._manual_reply_media_payload(
         int(params.get("contactId") or 0),
-        str(params.get("text") or ""),
+        str(params.get("file") or ""),
         guard=False,
     )
     if cancelled():
         raise task_jobs.TaskCancelled()
-    progress(95, "私信发送完成")
+    progress(95, "私信媒体发送完成")
     return result
 
 

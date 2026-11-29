@@ -97,6 +97,45 @@ def post_video_tencent(title, files, tags, account_file, category=TencentZoneTyp
     return results
 
 
+#: 图文/图集里的长文占位符（contentType=article 时没有真实素材文件）。
+NOTE_ARTICLE_PLACEHOLDER = "article"
+
+#: 明确不是图片的扩展名——图集/图文混入视频或文档时平台会报错，
+#: 与其让 Playwright 在深处失败，不如在进入上传器前就过滤并告警。
+NOTE_NON_IMAGE_SUFFIXES = {
+    ".mp4", ".mov", ".avi", ".mkv", ".flv", ".wmv", ".webm", ".m4v",
+    ".mp3", ".wav", ".aac", ".m4a", ".flac", ".ogg",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".txt", ".zip", ".rar", ".7z",
+}
+
+
+def resolve_note_images(files, *, allow_empty: bool = False) -> list[Path]:
+    """把图文/图集素材解析成真实存在的图片路径。
+
+    做三件事：过滤 ``article`` 占位、过滤不存在的文件（例如素材已被清理）、
+    过滤明显不是图片的文件（避免把视频混进图集）。``allow_empty=True`` 时
+    允许纯文本发布（小红书长文），否则没有有效图片时抛出明确错误，让发布
+    流程在进入浏览器自动化之前就失败，而不是卡在上传器内部。
+    """
+    paths: list[Path] = []
+    for raw in files or []:
+        name = str(raw or "").strip()
+        if not name or name == NOTE_ARTICLE_PLACEHOLDER:
+            continue
+        path = Path(BASE_DIR) / "videoFile" / name
+        if not path.is_file():
+            logger.warning("图文素材不存在，已跳过: {}", name)
+            continue
+        if path.suffix.lower() in NOTE_NON_IMAGE_SUFFIXES:
+            logger.warning("图文素材不是图片，已跳过: {}", name)
+            continue
+        paths.append(path)
+    if not paths and not allow_empty:
+        raise ValueError("没有可用的图片素材，无法发布图文/图集")
+    return paths
+
+
 def post_note_tencent(title, files, tags, account_file, category=TencentZoneTypes.LIFESTYLE.value,
                       enableTimer=False, videos_per_day=1, daily_times=None, start_days=0,
                       is_draft=False, desc="", collection_name=None, mentions=None,
@@ -104,7 +143,7 @@ def post_note_tencent(title, files, tags, account_file, category=TencentZoneType
                       product_title=None, shop_product_id=None, content_label=None):
     """Publish one image-text post per account through the Channels web UI."""
     account_file = [Path(BASE_DIR / "cookiesFile" / file) for file in account_file]
-    files = [Path(BASE_DIR / "videoFile" / file) for file in files]
+    files = resolve_note_images(files, allow_empty=False)
     publish_datetimes = build_publish_datetimes(
         account_file, enableTimer, videos_per_day, daily_times, start_days)
     strategy = (
@@ -183,8 +222,7 @@ def post_note_xhs(title, files, tags, account_file, category=TencentZoneTypes.LI
 
     account_file = [Path(BASE_DIR / "cookiesFile" / file) for file in account_file]
     # 长文占位 'article' 不是真实素材：过滤掉，允许纯文本发布（标题+正文）。
-    files = [f for f in (files or []) if str(f) != "article"]
-    files = [Path(BASE_DIR / "videoFile" / file) for file in files]
+    files = resolve_note_images(files, allow_empty=True)
     publish_datetimes = build_publish_datetimes(
         account_file, enableTimer, videos_per_day, daily_times, start_days)
     strategy = (
@@ -226,7 +264,7 @@ def post_note_DouYin(title, files, tags, account_file, category=TencentZoneTypes
     from uploader.douyin_uploader.main import DouYinNote
 
     account_file = [Path(BASE_DIR / "cookiesFile" / file) for file in account_file]
-    files = [Path(BASE_DIR / "videoFile" / file) for file in files]
+    files = resolve_note_images(files, allow_empty=False)
     publish_datetimes = build_publish_datetimes(
         account_file, enableTimer, videos_per_day, daily_times, start_days)
     strategy = (

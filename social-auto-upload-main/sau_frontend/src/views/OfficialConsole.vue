@@ -75,7 +75,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onDeactivated, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { API_BASE, authHeaders } from '@/config'
 import { http } from '@/utils/request'
@@ -94,9 +94,15 @@ const reloading = ref(false)
 const text = ref('')
 const stageRef = ref(null)
 const frameSrc = ref('')
-let tick = 0
 let timer = null
+let pollGeneration = 0
+let forceNextFrame = false
+let frameController = null
+let statusController = null
 let frameObjectUrl = ''
+let lastFrameVersion = -1
+const CONSOLE_POLL_INTERVAL_MS = 700
+const CONSOLE_REQUEST_TIMEOUT_MS = 8000
 
 const douyinAccounts = computed(() =>
   accountStore.accounts.filter(account => Number(account.type) === 3)
@@ -134,8 +140,9 @@ async function openSession() {
     sessionId.value = data.id || ''
     viewport.value = data.viewport || viewport.value
     if (data.accountId) accountId.value = data.accountId
-    startPolling()
-    await refreshStatus()
+    frameVersion.value = -1
+    lastFrameVersion = -1
+    startPolling({ forceFrame: true })
     ElMessage.success('窗口已打开，首屏可能需要 60~90 秒')
   } catch (error) {
     lastError.value = error?.message || '打开失败'
@@ -144,39 +151,76 @@ async function openSession() {
   }
 }
 
-function startPolling() {
+function startPolling({ forceFrame = false, delay = 0 } = {}) {
   stopPolling()
-  timer = window.setInterval(async () => {
-    if (document.hidden) return
-    tick += 1
-    frameVersion.value += 1
-    await Promise.all([refreshStatus(), refreshFrame()])
-  }, 900)
+  if (!sessionId.value || document.hidden) return
+  forceNextFrame = forceFrame
+  const generation = pollGeneration
+  const poll = async () => {
+    timer = null
+    if (generation !== pollGeneration || !sessionId.value || document.hidden) return
+    const version = await refreshStatus(generation)
+    if (generation !== pollGeneration || !sessionId.value || document.hidden) return
+    const shouldReadFrame = forceNextFrame || (Number.isFinite(version) && version !== lastFrameVersion)
+    forceNextFrame = false
+    if (shouldReadFrame) {
+      const loaded = await refreshFrame(generation, version)
+      if (loaded && Number.isFinite(version)) lastFrameVersion = version
+    }
+    if (generation === pollGeneration && sessionId.value && !document.hidden) {
+      timer = window.setTimeout(poll, CONSOLE_POLL_INTERVAL_MS)
+    }
+  }
+  timer = window.setTimeout(poll, Math.max(0, delay))
 }
 
 function stopPolling() {
+  pollGeneration += 1
   if (timer !== null) {
-    window.clearInterval(timer)
+    window.clearTimeout(timer)
     timer = null
   }
+  frameController?.abort()
+  statusController?.abort()
+  frameController = null
+  statusController = null
 }
 
-async function refreshFrame() {
-  if (!sessionId.value) return
+async function refreshFrame(generation = pollGeneration, version = null) {
+  const activeSessionId = sessionId.value
+  if (!activeSessionId || generation !== pollGeneration || document.hidden) return false
+  const controller = new AbortController()
+  frameController = controller
+  const timeout = window.setTimeout(() => controller.abort(), CONSOLE_REQUEST_TIMEOUT_MS)
   try {
     const response = await fetch(
-      `${API_BASE}/api/v2/console/frame?id=${encodeURIComponent(sessionId.value)}&t=${Date.now()}`,
-      { headers: authHeaders(), cache: 'no-store' }
+      `${API_BASE}/api/v2/console/frame?id=${encodeURIComponent(activeSessionId)}&t=${Date.now()}`,
+      { headers: authHeaders(), cache: 'no-store', signal: controller.signal }
     )
-    if (response.status !== 200) return
+    if (response.status !== 200) return false
     const blob = await response.blob()
-    if (!blob.size) return
+    if (!blob.size) return false
     const nextUrl = URL.createObjectURL(blob)
+    if (
+      controller.signal.aborted
+      || generation !== pollGeneration
+      || document.hidden
+      || sessionId.value !== activeSessionId
+    ) {
+      URL.revokeObjectURL(nextUrl)
+      return false
+    }
     if (frameObjectUrl) URL.revokeObjectURL(frameObjectUrl)
     frameObjectUrl = nextUrl
     frameSrc.value = nextUrl
+    if (Number.isFinite(version)) frameVersion.value = version
+    return true
   } catch (error) {
-    console.warn('读取官方窗口画面失败:', error)
+    if (!controller.signal.aborted) console.warn('读取官方窗口画面失败:', error)
+    return false
+  } finally {
+    window.clearTimeout(timeout)
+    if (frameController === controller) frameController = null
   }
 }
 
@@ -186,23 +230,41 @@ function clearFrame() {
   frameObjectUrl = ''
 }
 
-async function refreshStatus() {
-  if (!sessionId.value) return
+async function refreshStatus(generation = pollGeneration) {
+  const activeSessionId = sessionId.value
+  if (!activeSessionId || generation !== pollGeneration) return null
+  const controller = new AbortController()
+  statusController = controller
+  const timeout = window.setTimeout(() => controller.abort(), CONSOLE_REQUEST_TIMEOUT_MS)
   try {
-    const response = await http.get('/api/v2/console/status', { id: sessionId.value }, { silent: true })
+    const response = await http.get(
+      '/api/v2/console/status',
+      { id: activeSessionId },
+      { silent: true, signal: controller.signal, timeout: CONSOLE_REQUEST_TIMEOUT_MS }
+    )
+    if (controller.signal.aborted || generation !== pollGeneration || sessionId.value !== activeSessionId) {
+      return null
+    }
     const data = response?.data || {}
     status.value = data.status || status.value
     message.value = data.message || ''
     if (data.viewport) viewport.value = data.viewport
+    const version = Number(data.version)
     if (data.status === 'failed') {
       lastError.value = data.message || '内嵌窗口异常'
     }
+    return Number.isFinite(version) ? version : null
   } catch (error) {
+    if (controller.signal.aborted || generation !== pollGeneration) return null
     // 会话被回收时后端返回 404：给出明确提示并复位
     stopPolling()
     sessionId.value = ''
     status.value = 'idle'
     lastError.value = '窗口已关闭（可能空闲超时）'
+    return null
+  } finally {
+    window.clearTimeout(timeout)
+    if (statusController === controller) statusController = null
   }
 }
 
@@ -210,6 +272,7 @@ async function sendInput(kind, payload = {}) {
   if (!sessionId.value) return
   try {
     await http.post('/api/v2/console/input', { id: sessionId.value, kind, payload }, { silent: true })
+    if (sessionId.value && !document.hidden) startPolling({ forceFrame: true, delay: 120 })
   } catch (error) {
     lastError.value = error?.message || '操作失败'
   }
@@ -253,8 +316,6 @@ async function reloadPage() {
   reloading.value = true
   try {
     await sendInput('reload')
-    frameVersion.value += 1
-    await refreshFrame()
     ElMessage.success('已通知页面刷新')
   } finally {
     reloading.value = false
@@ -285,20 +346,25 @@ async function closeSession() {
   }
 }
 
+function handleVisibilityChange() {
+  // 标签页不可见后没有必要继续解码远端截图；同时释放后端的浏览器与账号租约。
+  if (document.hidden) void closeSession()
+}
+
 onMounted(async () => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   await loadAccounts()
   if (!accountId.value && douyinAccounts.value.length) {
     accountId.value = douyinAccounts.value[0].id
   }
 })
 
+// 顶层路由被 KeepAlive 缓存，onBeforeUnmount 不会在切走时触发。
+onDeactivated(() => void closeSession())
+
 onBeforeUnmount(() => {
-  stopPolling()
-  clearFrame()
-  // 页面离开必须释放：内嵌窗口占着账号的浏览器目录和账号租约
-  if (sessionId.value) {
-    http.post('/api/v2/console/close', { id: sessionId.value }, { silent: true }).catch(() => {})
-  }
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  void closeSession()
 })
 </script>
 

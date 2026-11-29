@@ -135,8 +135,15 @@ def _chat_items(chat: dict, messages: list[dict], account: dict,
     chat_id = _chat_id(chat)
     nickname = clean_text(sixin_chat.get("nickname"), 80) or "小红书用户"
     analyzed = []
+    skip_reasons: dict[str, int] = {}
     for raw in messages:
         message, sixin, extension = _message_parts(raw)
+        sent_at = _created_at(sixin, message)
+        if not sent_at:
+            skip_reasons["平台未提供有效消息时间"] = (
+                skip_reasons.get("平台未提供有效消息时间", 0) + 1
+            )
+            continue
         text, placeholder = _message_text(sixin)
         media = _message_media(message, sixin)
         placeholder = bool(placeholder or media["media_type"])
@@ -147,9 +154,9 @@ def _chat_items(chat: dict, messages: list[dict], account: dict,
             "raw": message, "sixin": sixin, "extension": extension,
             "text": text, "placeholder": placeholder, "media": media,
             "direction": direction, "confident": confident,
-            "created_at": _created_at(sixin, message),
+            "sent_at": sent_at,
         })
-    analyzed.sort(key=lambda item: item["created_at"])
+    analyzed.sort(key=lambda item: item["sent_at"])
     inbound_indexes = [
         index for index, item in enumerate(analyzed) if item["direction"] == "inbound"
     ]
@@ -164,7 +171,6 @@ def _chat_items(chat: dict, messages: list[dict], account: dict,
 
     label = _window_label(history_hours)
     items = []
-    skip_reasons: dict[str, int] = {}
     for index, entry in enumerate(analyzed):
         sixin = entry["sixin"]
         text = entry["text"]
@@ -177,7 +183,7 @@ def _chat_items(chat: dict, messages: list[dict], account: dict,
             # 方向判不出来时不回写，宁可少一条也不要伪造客户消息。
             skip_reasons["方向未知"] = skip_reasons.get("方向未知", 0) + 1
             continue
-        if history_hours and not is_recent(sixin.get("createdAt"), history_hours):
+        if history_hours and not is_recent(entry["sent_at"], history_hours):
             reason = f"超出近 {label}"
             skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
             continue
@@ -190,7 +196,7 @@ def _chat_items(chat: dict, messages: list[dict], account: dict,
             external_message_id = f"xhs-{raw_message_id}"
         else:
             fingerprint = "|".join((
-                chat_id, entry["created_at"], direction, text,
+                chat_id, entry["sent_at"], direction, text,
                 clean_text(sixin.get("senderId"), 120),
                 media["media_url"],
             ))
@@ -211,7 +217,8 @@ def _chat_items(chat: dict, messages: list[dict], account: dict,
             "direction": direction,
             "status": status,
             "delivery_status": "received" if inbound else "sent",
-            "created_at": entry["created_at"],
+            "sent_at": entry["sent_at"],
+            "time_source": "xiaohongshu_api",
             "auto_reply": allow_auto_reply,
             "intent": dm_ops.detect_intent(text) if allow_auto_reply else "low",
             **media,

@@ -45,3 +45,50 @@ export function shortDateTime(value) {
   if (!value) return ''
   return String(value).replace('T', ' ').slice(0, 16)
 }
+
+const IMAGE_MEDIA_EXTENSIONS = new Set([
+  'avif', 'bmp', 'gif', 'jpeg', 'jpg', 'png', 'webp',
+])
+const VIDEO_MEDIA_EXTENSIONS = new Set([
+  'm4v', 'mkv', 'mov', 'mp4', 'ogv', 'webm',
+])
+
+function mediaExtension(value) {
+  const path = String(value || '').split(/[?#]/, 1)[0]
+  const dot = path.lastIndexOf('.')
+  return dot >= 0 ? path.slice(dot + 1).toLowerCase() : ''
+}
+
+export function preferredMediaPath(message = {}) {
+  const mediaType = String(message.media_type || '').toLowerCase()
+  const mediaPath = String(message.media_path || '')
+  const thumbPath = String(message.media_thumb_path || '')
+  if (mediaType === 'video') {
+    if (IMAGE_MEDIA_EXTENSIONS.has(mediaExtension(thumbPath))) return thumbPath
+    if (IMAGE_MEDIA_EXTENSIONS.has(mediaExtension(mediaPath))) return mediaPath
+    if (VIDEO_MEDIA_EXTENSIONS.has(mediaExtension(mediaPath)) || mediaPath) return mediaPath
+  }
+  return mediaPath || thumbPath
+}
+
+export function messageMediaKind(message = {}) {
+  const mediaType = String(message.media_type || '').toLowerCase()
+  const path = preferredMediaPath(message)
+  const extension = mediaExtension(path)
+  if (['image', 'sticker', 'emotion'].includes(mediaType)) return 'image'
+  if (IMAGE_MEDIA_EXTENSIONS.has(extension)) return 'image'
+  if (mediaType === 'video' || VIDEO_MEDIA_EXTENSIONS.has(extension)) return 'video'
+  return mediaType ? 'file' : ''
+}
+
+export function isVideoPoster(message = {}) {
+  return String(message.media_type || '').toLowerCase() === 'video'
+    && messageMediaKind(message) === 'image'
+}
+
+export function messageTimeText(message = {}) {
+  const sentAt = shortDateTime(message.sent_at)
+  if (sentAt) return sentAt
+  if (message.direction !== 'outbound') return ''
+  return shortDateTime(message.ingested_at || message.created_at || message.sort_at)
+}

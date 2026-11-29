@@ -101,6 +101,30 @@ def _send_lock_for(account) -> threading.Lock:
         return lock
 
 
+@contextmanager
+def _send_guard(account):
+    """账号发送锁：**带超时**的 acquire。
+
+    原来是 ``with _send_lock_for(account)``——裸 Lock 无限等待。只要有一个
+    线程卡在发送里（浏览器 hang、页面 goto 超时叠加），后面所有发送会永久
+    排队，表现就是「点发送后一直转圈」。这里到点就抛，让调用方快速失败。
+    """
+    lock = _send_lock_for(account)
+    timeout = _lease_timeout()
+    acquired = lock.acquire(timeout=timeout)
+    if not acquired:
+        payload = account or {}
+        name = str(payload.get("userName") or payload.get("id") or "")
+        raise RuntimeError(f"账号“{name}”的发送通道繁忙（等待 {timeout:g} 秒未释放），请稍后重试")
+    try:
+        yield
+    finally:
+        try:
+            lock.release()
+        except RuntimeError:
+            pass
+
+
 def _account_by_type(account_type: int, account_name: str):
     if not MAIN_DB.exists():
         return None
@@ -260,7 +284,13 @@ def _douyin_send_acknowledged(responses: list[dict]) -> bool:
             continue
         payload = response.get("payload")
         if not isinstance(payload, dict):
-            return True
+            raw = response.get("body")
+            if raw:
+                from douyin_im_api import decode_send_ack
+
+                if decode_send_ack(raw, envelope=True).get("verified"):
+                    return True
+            continue
         rejected = False
         for key in ("status_code", "statusCode", "code"):
             if key not in payload:
@@ -332,12 +362,18 @@ def _watch_douyin_send_responses(page) -> list[dict]:
             return
         status = int(response.status)
         payload = None
+        body = b""
         if 200 <= status < 300:
             try:
                 payload = response.json()
             except Exception:
                 payload = None
-        responses.append({"status": status, "payload": payload})
+            if payload is None:
+                try:
+                    body = response.body()
+                except Exception:
+                    body = b""
+        responses.append({"status": status, "payload": payload, "body": body})
 
     page.on("response", on_response)
     return responses
@@ -465,7 +501,7 @@ def send_douyin_media(account_name: str, author: str,
     if not account:
         raise RuntimeError("未找到可用的抖音登录账号，请先在账号管理中登录")
 
-    with _send_lock_for(account), _serial_lease(account):
+    with _send_guard(account), _serial_lease(account):
         with sync_playwright() as playwright:
             context = open_persistent_account_context_sync(
                 playwright,
@@ -574,7 +610,12 @@ def send_douyin_media(account_name: str, author: str,
                 context.close()
 
 
-def send_douyin(account_name: str, author: str, text: str, dry_run: bool = False) -> dict:
+def send_douyin(
+    account_name: str, author: str, text: str, dry_run: bool = False,
+    *, client_message_id: str = "", raw_conversation_id: str = "",
+    conversation_type: int = 0, conversation_short_id: str = "",
+    peer_user_id: str = "", external_user_id: str = "",
+) -> dict:
     """Reply to one Douyin conversation through the creator web UI.
 
     ``dry_run=True`` 只走到"打开会话、输入内容、确认发送按钮可用"，不点发送。
@@ -590,7 +631,45 @@ def send_douyin(account_name: str, author: str, text: str, dry_run: bool = False
     if not account:
         raise RuntimeError("未找到可用的抖音登录账号，请先在账号管理中登录")
 
-    with _send_lock_for(account), _serial_lease(account):
+    client_message_id = str(client_message_id or "").strip() or hashlib.sha1(
+        f"{account['id']}|{author}|{text}|{time.time()}".encode("utf-8")
+    ).hexdigest()
+    with _send_guard(account), _serial_lease(account):
+        # ── 直发优先：纯 HTTP，**不经过浏览器事件循环** ────────────────────
+        # send_douyin_text_sync 会把协程提交到共享浏览器 loop，而快轮询/同步
+        # 一旦卡住（实测有一次跑 423 秒），发送就排在后面干等——「点发送后
+        # 三分钟没反应」就是它。这里先用 requests 直发，通常 2 秒完成。
+        if not dry_run and raw_conversation_id:
+            try:
+                from douyin_im_direct import DirectSendUnavailable, send_text_direct
+
+                return send_text_direct(
+                    account,
+                    {
+                        "external_conversation_id": raw_conversation_id,
+                        "conversation_type": int(conversation_type or 0),
+                        "conversation_short_id": conversation_short_id,
+                    },
+                    text,
+                    client_message_id,
+                )
+            except DirectSendUnavailable as exc:
+                logger.info("抖音直发不可用，回退浏览器路径: {}", exc)
+        try:
+            from douyin_dm_sync import send_douyin_text_sync
+
+            return send_douyin_text_sync(
+                account, text, client_message_id, dry_run=dry_run,
+                raw_conversation_id=raw_conversation_id,
+                conversation_type=int(conversation_type or 0),
+                conversation_short_id=conversation_short_id,
+                peer_user_id=peer_user_id,
+                external_user_id=external_user_id,
+                nickname=author,
+            )
+        except Exception as exc:
+            logger.warning("抖音 IM 直发失败，回退页面发送: {}", exc)
+            api_error = str(exc)[:300]
         with sync_playwright() as playwright:
             context = open_persistent_account_context_sync(
                 playwright,
@@ -634,26 +713,20 @@ def send_douyin(account_name: str, author: str, text: str, dry_run: bool = False
                 page.wait_for_timeout(2500)
 
                 delivered = _douyin_send_acknowledged(send_responses)
-                confirmed_by_dom = False
                 if not delivered:
-                    # 接口路径会随改版变化（message/send → im/... 都可能），
-                    # 所以再用"气泡里出现这条文本"作为独立确认。
-                    confirmed_by_dom = _douyin_sent_in_dom(page, text)
-                if not delivered and not confirmed_by_dom:
                     statuses = [item.get("status") for item in send_responses]
                     raise RuntimeError(
                         "抖音消息发送未获平台确认"
                         + (f"（响应码 {statuses}）" if statuses else "（未捕获发送接口，界面也未出现该消息）")
                     )
                 return {
-                    "client_message_id": hashlib.sha1(
-                        f"{account['id']}|{author}|{text}|{time.time()}".encode("utf-8")
-                    ).hexdigest(),
+                    "client_message_id": client_message_id,
                     "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "transport": "douyin-web",
                     "ack_statuses": [item.get("status") for item in send_responses],
-                    "ack_source": "api" if delivered else "dom",
+                    "ack_source": "api",
                     "send_button": bool(send_button is not None),
+                    "api_fallback_error": api_error,
                 }
             finally:
                 context.close()

@@ -1283,7 +1283,8 @@ def conversion_funnel(days: int = 30) -> dict:
         rows = [
             dict(row) for row in c.execute(
                 "SELECT m.direction,m.intent,m.status,m.delivery_status,m.contact_id,"
-                "m.created_at FROM messages m WHERE m.created_at>=?" + scope_sql,
+                "COALESCE(m.sent_at,m.created_at) AS sent_at FROM messages m "
+                "WHERE COALESCE(m.sent_at,m.created_at)>=?" + scope_sql,
                 [since, *scope_args],
             ).fetchall()
         ]

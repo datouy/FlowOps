@@ -135,7 +135,7 @@
                 <div class="conversation-main">
                   <div class="conversation-top">
                     <strong>{{ item.nickname || item.external_user_id || '未知用户' }}</strong>
-                    <span class="conversation-time">{{ shortTime(item.last_message_time) }}</span>
+                    <span class="conversation-time">{{ shortTime(item.last_message_time) || '未知' }}</span>
                   </div>
                   <div class="conversation-id">ID：{{ item.external_user_id || '未获取' }}</div>
                   <div class="conversation-tags">
@@ -185,51 +185,50 @@
                 </div>
               </div>
 
-              <div ref="messageList" v-loading="loadingMessages" class="message-list">
+              <div ref="messageList" v-loading="loadingMessages" class="message-list" @scroll.passive="handleMessageListScroll">
                 <div v-if="hasOlderMessages" class="load-older-wrap">
                   <el-button size="small" text :loading="loadingOlderMessages" @click="loadOlderMessages">
                     加载更早的聊天记录
                   </el-button>
                 </div>
-                <div v-for="(msg, index) in visibleMessages" :key="msg.id || index" class="message-row" :class="msg.direction">
+                <div v-for="(msg, index) in messages" :key="msg.id || index" class="message-row" :class="msg.direction">
                   <div class="message-bubble">
                     <div v-if="!mediaOnlyMessage(msg)" class="message-text">{{ msg.content }}</div>
-                    <div v-if="msg.media_type" class="message-media">
-                      <el-image
-                        v-if="['image', 'emotion', 'sticker'].includes(msg.media_type) && msg.media_path"
-                        :src="mediaUrl(msg.media_path)"
-                        :preview-src-list="[mediaUrl(msg.media_path)]"
-                        :preview-teleported="true"
-                        fit="contain"
-                        class="message-image"
-                      />
+                    <div v-if="msg.media_type || preferredMediaPath(msg)" class="message-media">
+                      <template v-if="messageMediaKind(msg) === 'image'">
+                        <div class="message-image-wrap">
+                          <el-image
+                            :src="mediaUrl(preferredMediaPath(msg))"
+                            :preview-src-list="[mediaUrl(preferredMediaPath(msg))]"
+                            :preview-teleported="true"
+                            @load="handleMessageMediaLoad"
+                            fit="contain"
+                            class="message-image"
+                          />
+                          <span v-if="msg.media_type === 'video'" class="message-media-badge">视频</span>
+                        </div>
+                        <div v-if="isVideoPoster(msg)" class="media-note">平台仅提供视频封面，原视频暂不可缓存</div>
+                      </template>
                       <video
-                        v-else-if="msg.media_type === 'video' && msg.media_path"
-                        :src="mediaUrl(msg.media_path)"
+                        v-else-if="messageMediaKind(msg) === 'video'"
+                        :src="mediaUrl(preferredMediaPath(msg))"
                         :poster="msg.media_thumb_path ? mediaUrl(msg.media_thumb_path) : undefined"
+                        @loadedmetadata="handleMessageMediaLoad"
                         controls
                         preload="metadata"
                         class="message-video"
                       />
-                      <template v-else-if="msg.media_type === 'video' && msg.media_thumb_path">
-                        <el-image
-                          :src="mediaUrl(msg.media_thumb_path)"
-                          :preview-src-list="[mediaUrl(msg.media_thumb_path)]"
-                          :preview-teleported="true"
-                          fit="contain"
-                          class="message-image"
-                        />
-                        <div class="media-note">平台仅提供视频封面，原视频暂不可缓存</div>
-                      </template>
                       <div v-else class="media-fallback">
                         <el-tag size="small" effect="plain">{{ mediaTypeLabel(msg.media_type) }}暂未缓存</el-tag>
                       </div>
-                      <div v-if="msg.media_path" class="media-actions">
-                        <a :href="mediaUrl(msg.media_path, true)" target="_blank" rel="noopener">下载 / 打开</a>
+                      <div v-if="preferredMediaPath(msg)" class="media-actions">
+                        <a :href="mediaUrl(preferredMediaPath(msg), true)" target="_blank" rel="noopener">下载 / 打开</a>
                       </div>
                     </div>
                     <div class="message-meta">
-                      <span>{{ shortDateTime(msg.created_at) }}</span>
+                      <span :title="msg.sent_at ? '平台发送时间' : (msg.direction === 'outbound' ? '消息未获平台发送确认，显示发送尝试时间' : '平台发送时间')">
+                        {{ messageTimeText(msg) || '发送时间未知' }}
+                      </span>
                       <el-tag v-if="msg.direction === 'outbound' && msg.auto_reply_status === 'auto'" size="small" effect="plain">自动</el-tag>
                       <el-tag v-if="msg.direction === 'outbound'" size="small" :type="deliveryTagType(msg.delivery_status)">
                         {{ deliveryText(msg.delivery_status) }}
@@ -242,9 +241,22 @@
                     <div v-if="showMessageSource(msg)" class="message-source">{{ msg.source_content }}</div>
                   </div>
                 </div>
-                <el-empty v-if="!loadingMessages && !visibleMessages.length" description="还没有文字或图片消息" :image-size="70" />
+                <el-empty v-if="!loadingMessages && !messages.length" description="还没有收到消息" :image-size="70" />
               </div>
 
+              <div v-if="currentContact.delivery_blocked" class="delivery-block">
+                <div class="delivery-block-main">
+                  <strong>该客户暂不可投递私信</strong>
+                  <span>
+                    平台限制（8610），冷静期至 {{ currentContact.delivery_blocked_until || '—' }}。
+                    期间不会再向平台发起发送请求。
+                  </span>
+                </div>
+                <div class="delivery-block-actions">
+                  <el-button size="small" type="primary" plain @click="openAlternatives">改用其它方式</el-button>
+                  <el-button size="small" @click="unblockDelivery">对方已回关，解除限制</el-button>
+                </div>
+              </div>
               <div class="composer">
                 <div class="composer-tools">
                   <el-select v-model="templateId" clearable filterable placeholder="选择快捷话术" @change="applyMessageTemplate">
@@ -282,6 +294,29 @@
                   </div>
                 </div>
               </div>
+              <el-dialog v-model="altVisible" title="改用其它方式联系客户" width="520px" append-to-body>
+                <div v-loading="altLoading" class="alt-body">
+                  <p v-if="altData.reason" class="alt-reason">{{ altData.reason }}</p>
+                  <p v-if="altData.attempts" class="alt-stat">
+                    该会话累计发送 {{ altData.attempts }} 次，失败 {{ altData.failed }} 次。
+                  </p>
+                  <div v-for="opt in altData.options" :key="opt.key" class="alt-item">
+                    <div class="alt-label">{{ opt.label }}</div>
+                    <div class="alt-detail">{{ opt.detail }}</div>
+                    <el-button
+                      v-if="opt.key === 'copy'"
+                      size="small"
+                      text
+                      type="primary"
+                      @click="copyReplyDraft"
+                    >复制当前输入框内容</el-button>
+                  </div>
+                </div>
+                <template #footer>
+                  <span class="alt-hint">解除限制后请尽快重试，平台通常会再次判定。</span>
+                  <el-button @click="altVisible = false">关闭</el-button>
+                </template>
+              </el-dialog>
             </template>
             <el-empty v-else description="从左侧选择一个客户会话" :image-size="100" />
           </section>
@@ -769,7 +804,8 @@ import { waitForTask } from '@/api/task'
 import { API_BASE, withToken } from '@/config'
 import {
   avatarText, deliveryTagType, deliveryText, intentTagType, intentText,
-  segmentTagType, shortDateTime, shortTime,
+  isVideoPoster, messageMediaKind, messageTimeText, preferredMediaPath,
+  segmentTagType, shortTime,
 } from '@/utils/dm-format'
 import { useLivePolling } from '@/composables/useLivePolling'
 
@@ -840,19 +876,9 @@ const accountFilterKey = ref('')
 const loadingConversations = ref(false)
 const currentContact = ref(null)
 const messages = ref([])
-const visibleMessages = computed(() => messages.value.filter(message => {
-  if (currentContact.value?.platform !== '抖音') return true
-  const mediaType = String(message.media_type || '').toLowerCase()
-  const text = String(message.content || '').trim()
-  return !['video', 'share'].includes(mediaType)
-    && !['[视频]', '[分享视频]', '分享[视频]'].includes(text)
-    && !text.startsWith('分享视频无法查看')
-    && !text.startsWith('该内容为视频')
-    && !text.startsWith('该内容为分享内容')
-}))
 const showMessageSource = (message) => {
   const source = String(message.source_content || '').trim()
-  return Boolean(source) && !/(私信同步|未读\s*\d+)/.test(source)
+  return Boolean(source) && !/(私信同步|创作者中心(?:IM接口|聊天记录)|未读\s*\d+)/.test(source)
 }
 const loadingMessages = ref(false)
 const loadingOlderMessages = ref(false)
@@ -861,6 +887,7 @@ const inboxLayout = ref(null)
 const inboxHeight = ref(0)
 const messageList = ref(null)
 const lastMessageId = ref(0)
+const messageListStickToBottom = ref(true)
 const liveTick = ref(0)
 const templates = ref([])
 const templateId = ref(null)
@@ -1177,7 +1204,7 @@ function setSyncStatus(platform, data) {
   else syncStatus.value = data
 }
 
-async function loadSyncStatus() {  loadDmHealth()
+async function loadSyncStatus() {
   if (hasNoAccounts.value) return []
   const targets = [
     ['抖音', '/dm/sync/status', syncForm, 0],
@@ -1304,10 +1331,19 @@ async function refreshLive() {
   const contactId = currentContact.value?.id
   const previousLastMessageTime = currentContact.value?.last_message_time || ''
   liveTick.value += 1
+  const tick = liveTick.value
   try {
-    await Promise.all([loadSyncStatus(), loadConversations(true)])
-    if (liveTick.value % 2 === 1) loadAnalytics()
-    if (liveTick.value % 6 === 1) loadStorageHealth()
+    // 快轮（每 5s）：只拉会话列表。新消息靠它即时可见。
+    await loadConversations(true)
+    // 中轮（约 30s）：统计数字，没必要每 5 秒重算。
+    if (tick % 2 === 1) loadAnalytics()
+    // 慢轮（约 90s）：同步状态 / 健康度 / 存储健康。
+    // 这三类变化极慢，原来每 5 秒刷一次是「几千个请求」的主要来源。
+    if (tick % 6 === 1) {
+      loadSyncStatus()
+      loadDmHealth()
+      loadStorageHealth()
+    }
     if (contactId) {
       const latest = conversations.value.find(item => item.id === contactId)
       const latestId = Number(latest?.last_message_id || 0)
@@ -1426,7 +1462,7 @@ async function markConversationRead(id) {
     const item = conversations.value.find(conversation => conversation.id === id)
     if (item) item.unread_count = 0
     if (currentContact.value?.id === id) currentContact.value.unread_count = 0
-    await loadAnalytics()
+    // 统计数字交给 refreshLive 的中轮去刷，避免每次已读都多打一次 analytics。
   } catch (error) {
     console.error(error)
   }
@@ -1448,7 +1484,9 @@ async function loadConversation(id, silent = false, incremental = false) {
       const byId = new Map(messages.value.map(message => [message.id, message]))
       for (const message of incoming) byId.set(message.id, message)
       messages.value = [...byId.values()].sort((a, b) => (
-        String(a.created_at || '').localeCompare(String(b.created_at || ''))
+        String(a.sort_at || a.sent_at || '').localeCompare(String(b.sort_at || b.sent_at || ''))
+        || Number(a.sort_order || 0) - Number(b.sort_order || 0)
+        || String(a.platform_sequence || '').localeCompare(String(b.platform_sequence || ''))
         || Number(a.id || 0) - Number(b.id || 0)
       ))
     } else {
@@ -1478,13 +1516,16 @@ async function loadOlderMessages() {
   try {
     const res = await dmApi.getConversation(contactId, {
       before: Number(first.id || 0),
-      before_at: first.created_at || '',
+      before_at: first.sort_at || first.sent_at || '',
+      before_order: Number(first.sort_order || 0),
     })
     const older = res.data.messages || []
     const byId = new Map(messages.value.map(message => [message.id, message]))
     for (const message of older) byId.set(message.id, message)
     messages.value = [...byId.values()].sort((a, b) => (
-      String(a.created_at || '').localeCompare(String(b.created_at || ''))
+      String(a.sort_at || a.sent_at || '').localeCompare(String(b.sort_at || b.sent_at || ''))
+      || Number(a.sort_order || 0) - Number(b.sort_order || 0)
+      || String(a.platform_sequence || '').localeCompare(String(b.platform_sequence || ''))
       || Number(a.id || 0) - Number(b.id || 0)
     ))
     hasOlderMessages.value = Boolean(res.data.has_more_before)
@@ -1503,7 +1544,21 @@ async function loadOlderMessages() {
 }
 
 function scrollToBottom() {
-  if (messageList.value) messageList.value.scrollTop = messageList.value.scrollHeight
+  if (!messageList.value) return
+  messageListStickToBottom.value = true
+  messageList.value.scrollTop = messageList.value.scrollHeight
+}
+
+function handleMessageListScroll() {
+  const list = messageList.value
+  if (!list) return
+  messageListStickToBottom.value = (
+    list.scrollHeight - list.scrollTop - list.clientHeight
+  ) < 80
+}
+
+function handleMessageMediaLoad() {
+  if (messageListStickToBottom.value) nextTick(scrollToBottom)
 }
 
 function applyMessageTemplate(id) {
@@ -1527,33 +1582,86 @@ async function sendReply() {
   if (!currentContact.value || sending.value) return
   const text = replyText.value.trim()
   if (!text) return ElMessage.warning('请先输入回复内容')
+  const contactId = currentContact.value.id
   sending.value = true
   replyText.value = ''
   templateId.value = null
   try {
-    const res = await dmApi.sendReplyAsync(currentContact.value.id, text)
-    const data = await waitForTask(res.data)
+    const clientMessageId = globalThis.crypto?.randomUUID?.()
+      || `dm-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    const res = await dmApi.sendReplyAsync(contactId, text, clientMessageId)
+    // 私信本身是秒级动作；超过 90 秒基本是卡住了，别让按钮转 15 分钟。
+    const data = await waitForTask(res.data, { timeout: 90000 })
     const status = data?.delivery_status
     if (status === 'sent') {
       const message = { '抖音': '回复已发送到抖音', '小红书': '回复已发送到小红书', '视频号': '回复已发送到视频号' }[currentContact.value?.platform]
       ElMessage.success(message || '回复已通过连接器发送')
-      localStorage.removeItem(draftKey(currentContact.value.id))
+      localStorage.removeItem(draftKey(contactId))
     }
     else if (status === 'failed') {
       replyText.value = text
       ElMessage.error(data?.delivery_error || '回复发送失败')
     }
     else ElMessage.warning('回复已记录为待人工发送，可在消息旁复制')
-    await Promise.all([loadConversation(currentContact.value.id), loadConversations(), loadAnalytics()])
   } catch (error) {
     replyText.value = text
     ElMessage.error(error.message || '回复发送失败，内容已恢复')
+  } finally {
+    sending.value = false
+    // 无论成功失败都要刷新，否则失败时气泡会一直停在「发送中」
+    await Promise.all([
+      loadConversation(contactId, true),
+      loadConversations(true),
+    ]).catch(() => {})
   }
-  finally { sending.value = false }
 }
 
-function mediaUrl(path, download = false) {
-  const safePath = String(path || '').split('/').map(encodeURIComponent).join('/')
+// ---- 8610：平台不允许给该客户发私信时的替代路径 ----
+const altVisible = ref(false)
+const altLoading = ref(false)
+const altData = reactive({ reason: '', attempts: 0, failed: 0, options: [] })
+
+async function openAlternatives() {
+  if (!currentContact.value) return
+  altVisible.value = true
+  altLoading.value = true
+  try {
+    const res = await dmApi.getDeliveryAlternatives(currentContact.value.id)
+    const data = res?.data || {}
+    altData.reason = data.reason || ''
+    altData.attempts = data.attempts || 0
+    altData.failed = data.failed || 0
+    altData.options = data.options || []
+  } catch (error) {
+    ElMessage.error(error.message || '加载替代方式失败')
+  } finally {
+    altLoading.value = false
+  }
+}
+
+async function unblockDelivery() {
+  if (!currentContact.value) return
+  try {
+    await dmApi.unblockDelivery(currentContact.value.id)
+    ElMessage.success('已解除投递冷静期，可以重试发送')
+    await loadConversation(currentContact.value.id, true)
+  } catch (error) {
+    ElMessage.error(error.message || '解除投递限制失败')
+  }
+}
+
+async function copyReplyDraft() {
+  const text = replyText.value.trim()
+  if (!text) return ElMessage.warning('输入框还是空的，先写一段话术')
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success('已复制，去抖音 App 里粘贴发送')
+  } catch {
+    ElMessage.warning('复制失败，请手动选中输入框内容复制')
+  }
+}
+
+function mediaUrl(path, download = false) {  const safePath = String(path || '').split('/').map(encodeURIComponent).join('/')
   const query = download ? '?download=1' : ''
   return withToken(`${apiBase}/dm/media/${safePath}${query}`)
 }
@@ -1941,8 +2049,10 @@ onActivated(() => {
 .message-row.outbound .message-bubble { background: #f5ebe6; border-color: #ead8cf; }
 .message-text { white-space: pre-wrap; word-break: break-word; line-height: 1.65; color: #232621; font-size: 14px; }
 .message-media { margin-top: 4px; }
+.message-image-wrap { position: relative; display: inline-block; max-width: 100%; }
 .message-image { display: block; max-width: min(360px, 58vw); max-height: 320px; border-radius: 8px; cursor: zoom-in; }
 .message-video { display: block; width: min(390px, 60vw); max-height: 360px; border-radius: 8px; background: #111; }
+.message-media-badge { position: absolute; top: 8px; right: 8px; padding: 2px 7px; border-radius: 999px; color: #fff; background: rgba(23, 25, 31, .72); font-size: 11px; line-height: 1.5; pointer-events: none; }
 .media-fallback { padding: 8px 2px; }
 .media-note { margin-top: 4px; color: #697068; font-size: 12px; }
 .media-actions { margin-top: 5px; font-size: 12px; }
@@ -2041,4 +2151,38 @@ onActivated(() => {
   .notice-row { grid-template-columns: 1fr; gap: 8px; }
   .conversation-pane { max-height: 460px; }
 }
+
+/* 8610 投递冷静期：横幅 + 替代方式面板 */
+.delivery-block {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 8px;
+  border: 1px solid #f0c78a;
+  border-radius: 10px;
+  background: #fdf6ec;
+}
+
+.delivery-block-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #8a5a12;
+}
+
+.delivery-block-main strong { font-size: 13px; color: #a4620c; }
+.delivery-block-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
+.alt-body { min-height: 80px; font-size: 13px; }
+.alt-reason { margin: 0 0 8px; color: #a4620c; line-height: 1.6; }
+.alt-stat { margin: 0 0 12px; color: #909399; font-size: 12px; }
+.alt-item { padding: 10px 0; border-top: 1px dashed #ebeef5; }
+.alt-item:first-of-type { border-top: none; }
+.alt-label { font-weight: 600; color: #303133; }
+.alt-detail { margin-top: 4px; color: #606266; line-height: 1.6; }
+.alt-hint { margin-right: auto; color: #909399; font-size: 12px; }
 </style>

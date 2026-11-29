@@ -27,10 +27,50 @@ _lock = threading.Lock()
 _queue: queue.Queue[str] = queue.Queue()
 _workers_started = False
 _runner_registry: dict[str, Callable] = {}
+_terminal_hooks: dict[str, Callable[[dict, str, str], None]] = {}
+
+#: 短任务（私信/N 秒级动作）允许的最长执行时间。超过即判定卡死并回收。
+#: 这类任务会长期占用账号租约，卡住后所有后续发送都要排到超时。
+_SHORT_RUNNING_KINDS = frozenset({"dm.reply", "dm.media", "dm.ai_draft"})
+
+
+def _parse_seconds(raw: str | None, default: int) -> int:
+    try:
+        value = int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+#: 默认 10 分钟；<=0 关闭回收
+TASK_STALE_SECONDS = _parse_seconds(os.environ.get("FLOWOPS_TASK_STALE_SECONDS"), 600)
 
 
 class TaskCancelled(RuntimeError):
     pass
+
+
+def terminal_hook(kind: str):
+    """注册任务终态回调：``fn(task_row, terminal_status, error)``。
+
+    只在**终态**（success / failed / cancelled）触发，重试回到 pending 不触发。
+    用于把结果回写到业务表（例如把仍停在 pending 的私信标成 failed），
+    否则前端会一直显示「发送中」。
+    """
+    def decorator(fn):
+        _terminal_hooks[str(kind)] = fn
+        return fn
+    return decorator
+
+
+def _notify_terminal(task: dict, terminal_status: str, error: str = "") -> None:
+    fn = _terminal_hooks.get(str(task.get("kind") or ""))
+    if fn is None:
+        return
+    try:
+        fn(task, terminal_status, error)
+    except Exception:
+        traceback.print_exc()
 
 
 def get_conn():
@@ -181,10 +221,12 @@ def _run(task_id: str) -> None:
             ))
         with _lock:
             status["processed"] += 1
+        _notify_terminal(task, "success")
     except TaskCancelled:
         with get_conn() as c:
             c.execute("""UPDATE async_task_jobs SET status='cancelled',error='用户取消',
                 finished_at=CURRENT_TIMESTAMP WHERE id=?""", (str(task_id),))
+        _notify_terminal(task, "cancelled", "用户取消")
     except Exception as exc:
         traceback.print_exc()
         attempts = int(task.get("attempts") or 1)
@@ -195,6 +237,48 @@ def _run(task_id: str) -> None:
             _queue.put(task_id)
         else:
             _finish_failed(task_id, str(exc)[:1000])
+            _notify_terminal(task, "failed", str(exc)[:1000])
+
+
+def reap_stale(limit: int = 200) -> int:
+    """回收长时间卡在 running 的短任务。
+
+    为什么必须有：任务一旦卡在同步阻塞调用里，它会一直持有该账号的租约
+    （heartbeat 线程还在续期），后续所有发送都要排队等 ``account_lease``
+    超时才失败——用户看到的就是「点发送后转圈十几分钟」。
+
+    这里只回收 ``_SHORT_RUNNING_KINDS``（秒级任务），发布/上传这类长任务不动。
+    """
+    if TASK_STALE_SECONDS <= 0:
+        return 0
+    kinds = sorted(_SHORT_RUNNING_KINDS)
+    marks = ",".join("?" for _ in kinds)
+    cutoff = f"-{int(TASK_STALE_SECONDS)} seconds"
+    reaped: list[dict] = []
+    with get_conn() as c:
+        rows = c.execute(
+            f"""SELECT * FROM async_task_jobs
+                WHERE status='running' AND kind IN ({marks})
+                  AND started_at IS NOT NULL
+                  AND started_at < datetime('now', ?)
+                ORDER BY started_at LIMIT ?""",
+            (*kinds, cutoff, int(limit)),
+        ).fetchall()
+        for row in rows:
+            task = dict(row)
+            reason = (f"任务执行超过 {TASK_STALE_SECONDS}s 未结束，判定卡死并回收")
+            cur = c.execute(
+                """UPDATE async_task_jobs SET status='failed',error=?,finished_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='running'""",
+                (reason[:1000], task["id"]),
+            )
+            if int(cur.rowcount or 0):
+                reaped.append(task)
+    for task in reaped:
+        with _lock:
+            status["failed"] += 1
+        _notify_terminal(task, "failed", task.get("error") or "任务超时被回收")
+    return len(reaped)
 
 
 def _finish_failed(task_id: str, error: str) -> None:
@@ -210,6 +294,11 @@ def _worker() -> None:
         try:
             task_id = _queue.get(timeout=15)
         except queue.Empty:
+            # 空闲时顺手回收卡死的短任务，释放它们占着的账号租约
+            try:
+                reap_stale()
+            except Exception:
+                traceback.print_exc()
             runtime_guard.beat("async-task-runner")
             continue
         with _lock:
@@ -247,6 +336,10 @@ def start_runtime() -> bool:
         _workers_started = True
         status["started"] = True
     _recover_interrupted()
+    try:
+        reap_stale()
+    except Exception:
+        traceback.print_exc()
     with get_conn() as c:
         pending = [row[0] for row in c.execute(
             "SELECT id FROM async_task_jobs WHERE status='pending' ORDER BY created_at"

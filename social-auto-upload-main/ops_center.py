@@ -114,7 +114,13 @@ def list_messages():
     sql += " ORDER BY CASE m.intent WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, m.id DESC LIMIT ? OFFSET ?"
     with get_conn() as c:
         total = int(c.execute(count_sql, count_args).fetchone()[0] or 0)
-        rows = [dict(r) for r in c.execute(sql, [*args, page_size, offset]).fetchall()]
+        rows = []
+        for source in c.execute(sql, [*args, page_size, offset]).fetchall():
+            row = dict(source)
+            if row.get("ingested_at") is None and row.get("created_at"):
+                row["legacy_created_at"] = row.get("legacy_created_at") or row["created_at"]
+            row["created_at"] = row.get("ingested_at")
+            rows.append(row)
     return jsonify({
         "code": 200, "data": rows, "msg": None,
         "pagination": page_meta(total, page, page_size),

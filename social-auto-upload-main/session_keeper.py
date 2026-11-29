@@ -54,6 +54,9 @@ _SUPERVISOR: threading.Thread | None = None
 _SUPERVISOR_STOP = threading.Event()
 _LAST_ROUND: dict[str, Any] = {"at": "", "results": [], "error": ""}
 _LAST_ROUND_LOCK = threading.Lock()
+# keeper_status 的短 TTL 缓存：状态是慢变量，几秒内重复计算纯属浪费。
+_STATUS_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
+_STATUS_CACHE_LOCK = threading.Lock()
 
 
 # --------------------------------------------------------------- 配置
@@ -519,6 +522,8 @@ def run_keeper_once(
             "results": results,
             "error": "",
         })
+    # 刚触达完：状态缓存必须立刻失效，前端马上刷新才能看到最新结论。
+    _invalidate_status_cache()
     return results
 
 
@@ -614,7 +619,37 @@ def stop_keeper(timeout: float = 5.0) -> None:
 
 
 def keeper_status(limit: int = 50) -> dict[str, Any]:
-    """前端/运维看板：每个账号的剩余天数、上次结论、下次触达时间。"""
+    """前端/运维看板：每个账号的剩余天数、上次结论、下次触达时间。
+
+    带一个极短的 TTL 缓存：账号管理页每隔几秒轮询一次，而本函数对每个账号
+    要做近十次 SQLite 查询（账本摘要 + 30 天计数）。不加缓存时，轮询会和
+    保活/评论/私信等后台写入争抢同一个库，前端就会整体变卡。
+    """
+    ttl = status_cache_ttl()
+    if ttl > 0:
+        with _STATUS_CACHE_LOCK:
+            cached = _STATUS_CACHE.get("data")
+            if cached is not None and time.monotonic() - _STATUS_CACHE["at"] < ttl:
+                return cached
+    data = _build_keeper_status(limit)
+    if ttl > 0:
+        with _STATUS_CACHE_LOCK:
+            _STATUS_CACHE["at"] = time.monotonic()
+            _STATUS_CACHE["data"] = data
+    return data
+
+
+def status_cache_ttl() -> float:
+    return max(0.0, _env_float("FLOWOPS_KEEPER_STATUS_TTL", 3.0))
+
+
+def _invalidate_status_cache() -> None:
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE["at"] = 0.0
+        _STATUS_CACHE["data"] = None
+
+
+def _build_keeper_status(limit: int = 50) -> dict[str, Any]:
     accounts = _accounts()
     items = []
     now = datetime.now()
@@ -663,3 +698,4 @@ def reset_for_tests() -> None:
     _SUPERVISOR_STOP.set()
     with _LAST_ROUND_LOCK:
         _LAST_ROUND.update({"at": "", "results": [], "error": ""})
+    _invalidate_status_cache()

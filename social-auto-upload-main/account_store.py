@@ -794,7 +794,33 @@ class AccountStore:
             return self.mark_checked(int(account_id), True, "")
         if value == "risk":
             return self.mark_throttled(int(account_id), reason or "触达遇到安全验证")
-        return self.mark_throttled(int(account_id), reason or f"触达未得出结论：{value or 'unknown'}")
+        # network / page_changed / probe_failed / 未知结果都是环境噪声，
+        # 不是平台风控：只留一条中性备注，不要写"触发平台风控，已降速"
+        # 这种误导性文案，也不动 status。
+        return self.mark_probe_note(
+            int(account_id), reason or f"触达未得出结论：{value or 'unknown'}",
+        )
+
+    def mark_probe_note(self, account_id: int, reason: str = "") -> bool:
+        """记录一次保活触达的**非风控**结论（网络/页面改版/探针异常）。
+
+        与 ``mark_throttled`` 的区别：这些结果不是平台风控，只是环境噪声，
+        不该被标记成"触发平台风控"，否则账号列表会出现大量误导性的风控提示。
+        同样不改 ``status``。
+        """
+        self.ensure_schema()
+        try:
+            with db_connect(self.db_path) as conn:
+                conn.execute(
+                    "UPDATE user_info SET fail_reason=?, updated_at=? WHERE id=?",
+                    (f"保活触达未得出有效结论：{(reason or '')[:200]}"[:240],
+                     now_text(), int(account_id)),
+                )
+                conn.commit()
+            return True
+        except Exception as exc:
+            logger.warning("记录账号 {} 保活触达备注失败: {}", account_id, exc)
+            return False
 
     def update_cookie_name(self, account_id: int, cookie_name: str) -> bool:
         self.ensure_schema()

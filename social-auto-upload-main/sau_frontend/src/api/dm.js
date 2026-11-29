@@ -22,14 +22,21 @@ export const dmApi = {
   getConversation: (id, params) => http.get(`/dm/conversations/${id}`, params),
   generateDraft: id => http.post(`/dm/conversations/${id}/ai-draft`),
   generateDraftAsync: id => http.post(`/dm/conversations/${id}/ai-draft-async`),
-  sendReply: (id, text) => http.post(`/dm/conversations/${id}/reply`, { text }),
-  sendReplyAsync: (id, text) => http.post(`/dm/conversations/${id}/reply-async`, { text }),
+  sendReply: (id, text, clientMessageId) => http.post(
+    `/dm/conversations/${id}/reply`, { text, clientMessageId },
+  ),
+  sendReplyAsync: (id, text, clientMessageId) => http.post(
+    `/dm/conversations/${id}/reply-async`, { text, clientMessageId },
+  ),
   uploadMedia(file, onUploadProgress) {
     const form = new FormData()
     form.append('file', file)
     return http.upload('/upload', form, onUploadProgress)
   },
   sendMedia: (id, file) => http.post(`/dm/conversations/${id}/reply-media`, { file }),
+  // 8610（平台不允许给该客户发私信）之后的可执行替代路径
+  getDeliveryAlternatives: id => http.get(`/dm/conversations/${id}/delivery-alternatives`),
+  unblockDelivery: id => http.post(`/dm/conversations/${id}/delivery-unblock`, {}),
   updateContact: (id, payload) => http.put(`/dm/contacts/${id}`, payload),
   saveRule: (id, payload) => id
     ? http.put(`/dm/rules/${id}`, payload)

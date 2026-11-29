@@ -233,7 +233,7 @@ def bind_tencent_channel_environment(
     assignment) and the caller is expected to surface the "shared local IP"
     risk instead of silently duplicating the login proxy.
     """
-    from utils.account_fingerprint import new_fingerprint, save_fingerprint
+    from utils.account_fingerprint import load_fingerprint, new_fingerprint, save_fingerprint
 
     source = load_environment(source_cookie)
     current = load_environment(target_cookie)
@@ -258,16 +258,17 @@ def bind_tencent_channel_environment(
         }
         _atomic_json(environment_path(target_cookie), result)
 
-    fingerprint = None
-    try:
-        from utils.account_fingerprint import load_fingerprint
-
-        fingerprint = load_fingerprint(target_cookie)
-    except Exception:
-        fingerprint = None
+    fingerprint = load_fingerprint(target_cookie)
     if fingerprint is None:
-        seed = f"tencent-channel:{int(account_id)}:{identity or target_cookie}"
-        fingerprint = new_fingerprint(seed, browser_version)
+        # 视频号网页会话绑定扫码时的设备身份。新账号第一次落盘如果随机生成
+        # 一套 UA / device_id，独立环境复验会被平台当成新设备并踢回登录页。
+        # 新 profile 可以独立，但首次证书必须继承扫码会话的指纹。
+        source_fingerprint = load_fingerprint(source_cookie)
+        if source_fingerprint:
+            fingerprint = dict(source_fingerprint)
+        else:
+            seed = f"tencent-channel:{int(account_id)}:{identity or target_cookie}"
+            fingerprint = new_fingerprint(seed, browser_version)
         save_fingerprint(target_cookie, fingerprint)
     _rewrite_storage_device_id(target_cookie, str(fingerprint.get("device_id") or ""))
     return result

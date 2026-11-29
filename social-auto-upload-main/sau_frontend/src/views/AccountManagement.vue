@@ -19,8 +19,9 @@
           :key="tab.name"
           :label="tab.label"
           :name="tab.name"
-        >
-          <div class="account-list-container">
+        />
+      </el-tabs>
+      <div class="account-list-container">
             <div class="account-toolbar">
               <div class="account-search">
               <el-input
@@ -28,8 +29,6 @@
                 placeholder="搜索账号"
                 prefix-icon="Search"
                 clearable
-                @clear="handleSearch"
-                @input="handleSearch"
               />
               </div>
               <div class="action-buttons">
@@ -59,167 +58,127 @@
             </div>
 
             <div v-if="activeAccounts.length > 0" class="account-list">
-              <div class="table-wrap">
-              <el-table :data="activeAccounts" class="account-table">
-                <el-table-column label="账号" width="210">
+              <el-table :data="activeAccounts" row-key="id" class="account-table">
+                <el-table-column label="账号" min-width="220">
                   <template #default="scope">
                     <div class="account-identity">
-                    <el-avatar :src="getDefaultAvatar(scope.row.name)" :size="40" />
-                      <div>
-                        <strong>{{ scope.row.name }}</strong>
-                        <span>登录账号</span>
+                      <el-avatar
+                        :size="36"
+                        class="account-avatar"
+                        :style="{ background: 'linear-gradient(135deg, #a64b2a, #7b321d)' }"
+                      >{{ avatarText(scope.row.name) }}</el-avatar>
+                      <div class="account-copy">
+                        <div class="account-title">
+                          <strong>{{ scope.row.name }}</strong>
+                          <el-tag size="small" effect="plain">{{ scope.row.platform }}</el-tag>
+                        </div>
+                        <span class="account-meta">{{ scope.row.identity || '身份待识别' }}</span>
                       </div>
                     </div>
                   </template>
                 </el-table-column>
-                <el-table-column prop="platform" label="平台" width="100">
+                <el-table-column label="运行状态" width="108">
                   <template #default="scope">
-                    <span class="platform-label">{{ scope.row.platform }}</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="健康度" width="270">
-                  <template #default="scope">
-                    <div class="health-cell">
-                      <span class="check-time mono">{{ scope.row.lastCheckAt || '未校验' }}</span>
+                    <div class="runtime-cell">
+                      <button
+                        class="status-value"
+                        :class="statusClass(scope.row.status)"
+                        :disabled="!isStatusClickable(scope.row.status)"
+                        :aria-label="isStatusClickable(scope.row.status) ? '账号异常，重新登录' : scope.row.status"
+                        @click="handleStatusClick(scope.row)"
+                      >
+                        <el-icon v-if="scope.row.status === '验证中'" class="is-loading"><Loading /></el-icon>
+                        <span v-else class="status-square" aria-hidden="true" />
+                        {{ scope.row.status }}
+                      </button>
                       <el-tooltip
-                        v-if="scope.row.failReason && scope.row.status === '异常'"
-                        :content="scope.row.failReason"
+                        :disabled="!scope.row.automation?.reason"
+                        :content="scope.row.automation?.reason || '自动动作正常'"
                         placement="top"
                       >
-                        <span class="health-note is-danger">失效原因</span>
-                      </el-tooltip>
-                      <el-tooltip
-                        v-else-if="scope.row.failReason"
-                        :content="scope.row.failReason"
-                        placement="top"
-                      >
-                        <span class="health-note">待确认</span>
-                      </el-tooltip>
-                      <el-tooltip
-                        v-if="isSharedSession(scope.row)"
-                        content="与其它账号来自同一次扫码，共享同一个登录会话；它们会一起失效，也会一起修好"
-                        placement="top"
-                      >
-                        <span class="health-note">共用登录</span>
-                      </el-tooltip>
-                      <el-button
-                        link
-                        size="small"
-                        class="recheck-button"
-                        :loading="checkingAccountId === scope.row.id"
-                        @click="handleCheckAccount(scope.row)"
-                      >复检</el-button>
-                    </div>
-                  </template>
-                </el-table-column>
-                <el-table-column label="会话保活" width="215">
-                  <template #default="scope">
-                    <div class="session-cell">
-                      <div class="session-head">
-                        <span
-                          class="session-days mono"
-                          :class="sessionDaysClass(scope.row)"
-                        >{{ sessionDaysText(scope.row) }}</span>
-                        <el-tooltip
-                          :content="sessionTooltip(scope.row)"
-                          placement="top"
-                        >
-                          <span class="health-note">触达</span>
-                        </el-tooltip>
-                        <el-button
-                          link
-                          size="small"
-                          class="session-touch"
-                          :loading="touchingAccountId === scope.row.id"
-                          :disabled="!accountStore.keeper.enabled || scope.row.automation?.paused"
-                          @click="handleTouchSession(scope.row)"
-                        >立即续期</el-button>
-                      </div>
-                      <span class="session-meta">
-                        {{ sessionOutcomeText(scope.row) }}
-                        <template v-if="scope.row.session?.lastTouchedAt">
-                          · {{ scope.row.session.lastTouchedAt.slice(5, 16) }}
-                        </template>
-                      </span>
-                    </div>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="status" label="登录状态" width="110">
-                  <template #default="scope">
-                    <button
-                      class="status-value"
-                      :class="statusClass(scope.row.status)"
-                      :disabled="!isStatusClickable(scope.row.status)"
-                      :aria-label="isStatusClickable(scope.row.status) ? '账号异常，重新登录' : scope.row.status"
-                      @click="handleStatusClick(scope.row)"
-                    >
-                      <el-icon :class="scope.row.status === '验证中' ? 'is-loading' : ''" v-if="scope.row.status === '验证中'">
-                        <Loading />
-                      </el-icon>
-                      <span v-else class="status-square" aria-hidden="true" />
-                      {{ scope.row.status }}
-                    </button>
-                  </template>
-                </el-table-column>
-                <el-table-column label="自动动作" width="145">
-                  <template #default="scope">
-                    <el-tooltip
-                      :disabled="!scope.row.automation?.reason"
-                      :content="scope.row.automation?.reason || '自动动作正常'"
-                      placement="top"
-                    >
-                      <div class="automation-cell">
                         <el-tag
                           :type="scope.row.automation?.paused ? 'danger' : 'success'"
                           effect="plain"
                           size="small"
-                        >
-                          {{ scope.row.automation?.paused ? '已暂停' : '运行中' }}
-                        </el-tag>
-                        <span v-if="scope.row.automation?.pauseUntil" class="automation-until">
-                          {{ scope.row.automation.pauseUntil }}
-                        </span>
-                      </div>
-                    </el-tooltip>
-                  </template>
-                </el-table-column>
-                <el-table-column label="账号能力" width="280">
-                  <template #default="scope">
-                    <div v-if="attentionCapabilities(scope.row).length" class="capability-grid">
-                      <el-tooltip
-                        v-for="capability in attentionCapabilities(scope.row)"
-                        :key="capability.key"
-                        :content="capability.reason || capability.label"
-                        placement="top"
-                      >
-                        <span
-                          class="capability-pill"
-                          :class="`is-${capability.state}`"
-                        >
-                          <span class="capability-name">{{ capability.label }}</span>
-                          <span class="capability-state">{{ capability.stateLabel }}</span>
-                        </span>
+                        >{{ scope.row.automation?.paused ? '自动已暂停' : '自动运行中' }}</el-tag>
                       </el-tooltip>
                     </div>
-                    <span v-else class="capability-summary">{{ accountCapabilities(scope.row).length }} 项正常</span>
-                    <el-button
-                      v-if="needsDmProbe(scope.row)"
-                      link
-                      size="small"
-                      class="dm-probe-button"
-                      :loading="dmProbingId === scope.row.id"
-                      @click="handleProbeDm(scope.row)"
-                    >检测私信</el-button>
                   </template>
                 </el-table-column>
-                <el-table-column label="操作" width="190" align="right">
+                <el-table-column label="健康与保活" min-width="270">
+                  <template #default="scope">
+                    <div class="health-session-cell">
+                      <div class="health-summary">
+                        <span class="session-days" :class="sessionDaysClass(scope.row)">
+                          {{ sessionDaysText(scope.row) }}
+                        </span>
+                        <span class="health-separator" aria-hidden="true" />
+                        <span class="check-time">{{ shortTime(scope.row.lastCheckAt) || '未校验' }}</span>
+                        <el-tooltip
+                          v-if="scope.row.failReason"
+                          :content="scope.row.failReason"
+                          placement="top"
+                        >
+                          <span class="health-note is-danger">异常原因</span>
+                        </el-tooltip>
+                        <el-button
+                          link
+                          size="small"
+                          :loading="checkingAccountId === scope.row.id"
+                          @click="handleCheckAccount(scope.row)"
+                        >复检</el-button>
+                      </div>
+                      <div class="health-detail">
+                        <span>{{ sessionOutcomeText(scope.row) }}</span>
+                        <span v-if="isSharedSession(scope.row)">共用登录</span>
+                        <span class="health-detail-spacer" />
+                        <el-tooltip :content="sessionTooltip(scope.row)" placement="top">
+                          <el-button link size="small">会话详情</el-button>
+                        </el-tooltip>
+                        <el-button
+                          link
+                          size="small"
+                          :loading="touchingAccountId === scope.row.id"
+                          :disabled="!accountStore.keeper.enabled || scope.row.automation?.paused"
+                          @click="handleTouchSession(scope.row)"
+                        >续期</el-button>
+                      </div>
+                    </div>
+                  </template>
+                </el-table-column>
+                <el-table-column label="能力" width="205">
+                  <template #default="scope">
+                    <div class="capability-cell">
+                      <div v-if="attentionCapabilities(scope.row).length" class="capability-grid">
+                        <el-tooltip
+                          v-for="capability in attentionCapabilities(scope.row)"
+                          :key="capability.key"
+                          :content="capability.reason || capability.label"
+                          placement="top"
+                        >
+                          <span class="capability-pill" :class="`is-${capability.state}`">
+                            <span class="capability-name">{{ capability.label }}</span>
+                            <span class="capability-state">{{ capability.stateLabel }}</span>
+                          </span>
+                        </el-tooltip>
+                      </div>
+                      <span v-else class="capability-summary">{{ accountCapabilities(scope.row).length }} 项正常</span>
+                      <el-button
+                        v-if="needsDmProbe(scope.row)"
+                        link
+                        size="small"
+                        class="dm-probe-button"
+                        :loading="dmProbingId === scope.row.id"
+                        @click="handleProbeDm(scope.row)"
+                      >检测私信</el-button>
+                    </div>
+                  </template>
+                </el-table-column>
+                <el-table-column label="操作" width="150" align="right">
                   <template #default="scope">
                     <div class="row-actions">
                       <el-button size="small" @click="handleEdit(scope.row)">编辑</el-button>
-                      <el-dropdown
-                        trigger="click"
-                        @command="command => handleMoreCommand(command, scope.row)"
-                      >
+                      <el-dropdown trigger="click" @command="command => handleMoreCommand(command, scope.row)">
                         <el-button size="small">
                           更多
                           <el-icon><ArrowDown /></el-icon>
@@ -246,15 +205,12 @@
                   </template>
                 </el-table-column>
               </el-table>
-              </div>
             </div>
 
             <div v-else class="empty-data">
-              <el-empty :description="tabEmptyText(tab)" />
+              <el-empty :description="tabEmptyText" />
             </div>
-          </div>
-        </el-tab-pane>
-      </el-tabs>
+      </div>
     </section>
     
     <!-- 添加/编辑账号对话框 -->
@@ -633,7 +589,16 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import {
+  ref,
+  reactive,
+  computed,
+  onMounted,
+  onActivated,
+  onDeactivated,
+  onBeforeUnmount,
+  watch,
+} from 'vue'
 import {
   ArrowDown,
   CircleCheckFilled,
@@ -885,8 +850,11 @@ const SESSION_OUTCOME_LABELS = {
   network: '网络失败',
   page_changed: '页面可能改版',
   probe_failed: '探针异常',
-  window_warning: '窗口预警'
+  window_warning: '窗口预警',
+  deferred: '本轮已延后'
 }
+
+const shortTime = (value) => String(value || '').slice(5, 16)
 
 const touchingAccountId = ref(null)
 
@@ -1007,15 +975,11 @@ function clearAccountFilters() {
   }
 }
 
-const tabEmptyText = (tab) => {
+const tabEmptyText = computed(() => {
   if (attentionOnly.value && !searchKeyword.value) return '账号状态正常'
-  return tab.name === 'all' ? '暂无账号数据' : `暂无${tab.label}账号数据`
-}
-
-// 搜索处理
-const handleSearch = () => {
-  // 搜索逻辑已通过计算属性实现
-}
+  const tab = accountTabs.find(item => item.name === activeTab.value)
+  return !tab || tab.name === 'all' ? '暂无账号数据' : `暂无${tab.label}账号数据`
+})
 
 // 对话框相关
 const dialogVisible = ref(false)
@@ -1118,10 +1082,19 @@ const interactiveFrameUrl = ref('')
 const interactiveImageRef = ref(null)
 const remoteInputText = ref('')
 const remotePointerDown = ref(false)
-let interactiveFrameTimer = null
-let interactiveStatusTimer = null
+const INTERACTIVE_POLL_INTERVAL_MS = 1000
+const INTERACTIVE_REQUEST_TIMEOUT_MS = 8000
+let interactivePollTimer = null
+let interactiveActionRefreshTimer = null
+let interactiveCompletionTimer = null
+let interactivePollGeneration = 0
 let interactiveFrameLoading = false
 let interactiveFrameObjectUrl = ''
+let interactiveFrameVersion = -1
+let interactiveFrameController = null
+let interactiveStatusController = null
+let interactiveStatusLoading = false
+let accountPageActive = false
 let remoteLastMoveAt = 0
 const remoteZoom = ref(1)
 const qrZoom = ref(1)
@@ -1602,11 +1575,9 @@ const handleReLogin = (row) => {
   dialogVisible.value = true
 }
 
-// 获取默认头像
-const getDefaultAvatar = (name) => {
-  // 使用简单的默认头像，可以基于用户名生成不同的颜色
-  return `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=random`
-}
+// 头像直接在本地渲染首字。以前每行都请求 ui-avatars.com，账号一多就会同时
+// 产生大量跨域图片请求和图片解码任务，离线和内网环境下还会一直占着连接。
+const avatarText = (name) => Array.from(String(name || '账').trim())[0]?.toUpperCase() || '账'
 
 // SSE事件源对象
 let eventSource = null
@@ -1642,15 +1613,22 @@ const cancelLogin = () => {
   dialogVisible.value = false
 }
 
-const clearInteractiveTimers = () => {
-  if (interactiveFrameTimer) {
-    clearInterval(interactiveFrameTimer)
-    interactiveFrameTimer = null
+const clearInteractiveTimers = ({ abort = true } = {}) => {
+  interactivePollGeneration += 1
+  if (interactivePollTimer) {
+    clearTimeout(interactivePollTimer)
+    interactivePollTimer = null
   }
-  if (interactiveStatusTimer) {
-    clearInterval(interactiveStatusTimer)
-    interactiveStatusTimer = null
+  if (interactiveActionRefreshTimer) {
+    clearTimeout(interactiveActionRefreshTimer)
+    interactiveActionRefreshTimer = null
   }
+  if (abort) {
+    interactiveFrameController?.abort()
+    interactiveStatusController?.abort()
+  }
+  interactiveFrameController = null
+  interactiveStatusController = null
 }
 
 const releaseInteractiveFrame = () => {
@@ -1659,6 +1637,7 @@ const releaseInteractiveFrame = () => {
     interactiveFrameObjectUrl = ''
   }
   interactiveFrameUrl.value = ''
+  interactiveFrameVersion = -1
 }
 
 const resetInteractiveLogin = () => {
@@ -1686,38 +1665,66 @@ const closeInteractiveLogin = (notifyServer = true) => {
   resetInteractiveLogin()
 }
 
-const refreshInteractiveFrame = async () => {
-  if (!interactiveLoginId.value || interactiveFrameLoading) return
+const interactivePollingAllowed = () => (
+  accountPageActive
+  && !document.hidden
+  && Boolean(interactiveLoginId.value)
+  && interactiveBrowserLive.value
+)
+
+const refreshInteractiveFrame = async ({ force = false, version = null } = {}) => {
+  const sessionId = interactiveLoginId.value
+  if (!sessionId || interactiveFrameLoading || !accountPageActive || document.hidden) return false
   // collecting 阶段也要继续拉帧：用户需要在窗口里点频道切换
-  if (!interactiveBrowserLive.value) return
+  if (!interactiveBrowserLive.value) return false
+  if (!force && Number.isFinite(version) && version === interactiveFrameVersion) return false
   interactiveFrameLoading = true
+  const controller = new AbortController()
+  interactiveFrameController = controller
+  const timeout = window.setTimeout(() => controller.abort(), INTERACTIVE_REQUEST_TIMEOUT_MS)
   try {
     const response = await fetch(
-      `${API_BASE}/interactiveLogin/frame?id=${encodeURIComponent(interactiveLoginId.value)}&t=${Date.now()}`,
-      { headers: authHeaders(), cache: 'no-store' }
+      `${API_BASE}/interactiveLogin/frame?id=${encodeURIComponent(sessionId)}&t=${Date.now()}`,
+      { headers: authHeaders(), cache: 'no-store', signal: controller.signal }
     )
     if (response.ok && response.status === 200) {
       const blob = await response.blob()
       if (blob.size > 0) {
         const nextUrl = URL.createObjectURL(blob)
+        if (
+          controller.signal.aborted
+          || !accountPageActive
+          || document.hidden
+          || interactiveLoginId.value !== sessionId
+        ) {
+          URL.revokeObjectURL(nextUrl)
+          return false
+        }
         if (interactiveFrameObjectUrl) URL.revokeObjectURL(interactiveFrameObjectUrl)
         interactiveFrameObjectUrl = nextUrl
         interactiveFrameUrl.value = nextUrl
+        if (Number.isFinite(version)) interactiveFrameVersion = version
+        return true
       }
     }
   } catch (error) {
     // A later poll will recover from a transient frame timeout.
   } finally {
+    window.clearTimeout(timeout)
+    if (interactiveFrameController === controller) interactiveFrameController = null
     interactiveFrameLoading = false
   }
+  return false
 }
 
 const completeInteractiveLogin = () => {
   if (interactiveLoginStatus.value === 'success') return
   interactiveLoginStatus.value = 'success'
   interactiveLoginMessage.value = '登录成功，账号和 Cookie 已保存'
-  clearInteractiveTimers()
-  setTimeout(async () => {
+  clearInteractiveTimers({ abort: false })
+  interactiveCompletionTimer = window.setTimeout(async () => {
+    interactiveCompletionTimer = null
+    if (!accountPageActive) return
     dialogVisible.value = false
     interactiveLoginActive.value = false
     reLoginMode.value = false
@@ -1747,13 +1754,28 @@ const finishInteractiveLogin = async () => {
 }
 
 const pollInteractiveLogin = async () => {
-  if (!interactiveLoginId.value) return
+  const sessionId = interactiveLoginId.value
+  if (!sessionId || interactiveStatusLoading || !interactivePollingAllowed()) return
+  interactiveStatusLoading = true
+  const controller = new AbortController()
+  interactiveStatusController = controller
+  const timeout = window.setTimeout(() => controller.abort(), INTERACTIVE_REQUEST_TIMEOUT_MS)
   try {
     const response = await http.get(
       '/interactiveLogin/status',
-      { id: interactiveLoginId.value },
-      { silent: true }
+      { id: sessionId },
+      {
+        silent: true,
+        signal: controller.signal,
+        timeout: INTERACTIVE_REQUEST_TIMEOUT_MS,
+      }
     )
+    if (
+      controller.signal.aborted
+      || !accountPageActive
+      || document.hidden
+      || interactiveLoginId.value !== sessionId
+    ) return
     const data = response.data || {}
     interactiveLoginMessage.value = data.message || interactiveLoginMessage.value
     if (Number.isFinite(Number(data.saved_count))) {
@@ -1765,11 +1787,22 @@ const pollInteractiveLogin = async () => {
         accountStore.loadHealth()
       }
     }
+    const version = Number(data.version)
+    const nextStatus = data.status || interactiveLoginStatus.value
+    interactiveLoginStatus.value = nextStatus
+    // 后端每推一个新帧才递增 version。只有在画面真的变化时才下载图片，
+    // 不再按固定 220ms 重复下载完全相同的一帧。
+    if (
+      ['starting', 'running', 'collecting'].includes(nextStatus)
+      && Number.isFinite(version)
+      && version !== interactiveFrameVersion
+    ) {
+      await refreshInteractiveFrame({ version })
+    }
     if (data.status === 'collecting') {
       // 视频号"一次扫码、多频道保存"：窗口保持打开，等用户切换频道继续保存，
       // 或点「完成并关闭」。绝不能在这里关窗——关掉就等于开一次新会话，
       // 会把刚保存的会话挤下线。
-      interactiveLoginStatus.value = 'collecting'
       return
     }
     if (data.status === 'success') {
@@ -1783,12 +1816,38 @@ const pollInteractiveLogin = async () => {
       interactiveLoginStatus.value = data.status || interactiveLoginStatus.value
     }
   } catch (error) {
-    if (error?.response?.status === 404) {
+    if (!controller.signal.aborted && error?.response?.status === 404) {
       clearInteractiveTimers()
       interactiveLoginStatus.value = 'failed'
       interactiveLoginMessage.value = '登录窗口已关闭，请重新打开'
     }
+  } finally {
+    window.clearTimeout(timeout)
+    if (interactiveStatusController === controller) interactiveStatusController = null
+    interactiveStatusLoading = false
   }
+}
+
+const scheduleInteractivePoll = (delay = INTERACTIVE_POLL_INTERVAL_MS) => {
+  if (interactivePollTimer) clearTimeout(interactivePollTimer)
+  if (!interactivePollingAllowed()) {
+    interactivePollTimer = null
+    return
+  }
+  const generation = interactivePollGeneration
+  interactivePollTimer = window.setTimeout(async () => {
+    interactivePollTimer = null
+    if (generation !== interactivePollGeneration || !interactivePollingAllowed()) return
+    await pollInteractiveLogin()
+    if (generation === interactivePollGeneration && interactivePollingAllowed()) {
+      scheduleInteractivePoll()
+    }
+  }, Math.max(0, delay))
+}
+
+const startInteractivePolling = () => {
+  clearInteractiveTimers()
+  if (interactivePollingAllowed()) scheduleInteractivePoll(0)
 }
 
 const startInteractiveLogin = async (name, accountId = null, platform = 'douyin', options = {}) => {
@@ -1817,9 +1876,9 @@ const startInteractiveLogin = async (name, accountId = null, platform = 'douyin'
     interactiveLoginId.value = data.session || ''
     interactiveLoginStatus.value = data.status || 'running'
     interactiveLoginMessage.value = data.message || `请在${platformLabel}官方窗口完成登录`
-    interactiveFrameTimer = setInterval(refreshInteractiveFrame, 220)
-    interactiveStatusTimer = setInterval(pollInteractiveLogin, 450)
-    refreshInteractiveFrame()
+    interactiveFrameVersion = -1
+    // 状态请求负责发现新帧；每次请求完成后才安排下一次，网络变慢时不会叠加。
+    startInteractivePolling()
   } catch (error) {
     interactiveLoginStatus.value = 'failed'
     interactiveLoginMessage.value = error?.message || `打开${platformLabel}官方登录窗口失败`
@@ -1861,8 +1920,12 @@ const sendRemoteInput = (kind, payload = {}) => {
     { id: interactiveLoginId.value, kind, payload },
     { silent: true }
   ).catch(() => {})
-  // 点击后立即拉一帧，让画面尽快反映操作结果
-  setTimeout(() => refreshInteractiveFrame(), 40)
+  // 用户操作后补拉一次最新画面；后台自动轮询仍由状态版本统一节流。
+  if (interactiveActionRefreshTimer) clearTimeout(interactiveActionRefreshTimer)
+  interactiveActionRefreshTimer = window.setTimeout(() => {
+    interactiveActionRefreshTimer = null
+    refreshInteractiveFrame({ force: true })
+  }, 120)
 }
 
 const remotePoint = (event) => {
@@ -2237,11 +2300,45 @@ const submitAccountForm = () => {
   })
 }
 
-// 组件卸载前关闭SSE连接
-onBeforeUnmount(() => {
-  closeInteractiveLogin()
+const suspendInteractiveResources = () => {
+  accountPageActive = false
+  if (interactiveCompletionTimer) {
+    clearTimeout(interactiveCompletionTimer)
+    interactiveCompletionTimer = null
+  }
+  clearInteractiveTimers()
   clearVerifyCooldown()
   closeSSEConnection()
+  closeInteractiveLogin()
+  dialogVisible.value = false
+}
+
+const handleVisibilityChange = () => {
+  if (document.hidden) {
+    clearInteractiveTimers()
+    clearVerifyCooldown()
+    return
+  }
+  if (accountPageActive && interactiveBrowserLive.value) startInteractivePolling()
+}
+
+onMounted(() => {
+  accountPageActive = true
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+})
+
+onActivated(() => {
+  accountPageActive = true
+  if (interactiveBrowserLive.value) startInteractivePolling()
+})
+
+// App.vue 使用 KeepAlive，切走路由不会触发 onBeforeUnmount。必须在这里
+// 主动关闭 SSE、画面轮询和后端登录窗口，否则它们会在后台持续运行。
+onDeactivated(suspendInteractiveResources)
+
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  suspendInteractiveResources()
 })
 </script>
 
@@ -2341,7 +2438,7 @@ onBeforeUnmount(() => {
     }
 
     :deep(.el-tabs__content) {
-      padding-bottom: 24px;
+      display: none;
     }
   }
   
@@ -2389,21 +2486,6 @@ onBeforeUnmount(() => {
     margin-left: auto;
   }
 
-  // 会话保活列：剩余天数 + 上次触达结论 + 立即续期
-  .session-cell {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .session-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    white-space: nowrap;
-  }
-
   .session-days {
     font-size: 12px;
     font-weight: 600;
@@ -2424,20 +2506,6 @@ onBeforeUnmount(() => {
       color: $text-secondary;
       font-weight: 400;
     }
-  }
-
-  .session-touch {
-    margin-left: auto;
-    font-size: 12px;
-  }
-
-  .session-meta {
-    color: var(--el-text-color-secondary);
-    font-size: 11px;
-    line-height: 1.3;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   // "未检测"时的检测入口
@@ -2493,10 +2561,6 @@ onBeforeUnmount(() => {
     }
   }
   
-  .table-wrap {
-    overflow-x: auto;
-  }
-
   .table-scroll-hint {
     display: none;
     margin: 0 0 8px;
@@ -2506,46 +2570,126 @@ onBeforeUnmount(() => {
 
   .account-table {
     width: 100%;
-    min-width: 1460px;
+
+    :deep(.el-table__cell) {
+      padding: 10px 0;
+    }
   }
 
   .account-identity {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     min-width: 0;
 
-    > div {
+    .account-avatar {
+      flex: 0 0 36px;
+      color: #fff;
+      background: linear-gradient(135deg, #a64b2a, #7b321d);
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .account-copy {
       display: flex;
       flex-direction: column;
       min-width: 0;
-      gap: 3px;
+      gap: 4px;
     }
 
-    strong {
+    .account-title {
+      display: flex;
+      align-items: center;
+      min-width: 0;
+      gap: 6px;
+    }
+
+    .account-title strong {
       overflow: hidden;
       color: $text-primary;
       font-size: 13px;
-      font-weight: 500;
+      font-weight: 600;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
 
-    span {
+    .account-title :deep(.el-tag) {
+      flex: none;
+      height: 20px;
+      padding: 0 6px;
+      font-size: 10px;
+    }
+
+    .account-meta {
+      overflow: hidden;
       color: $text-secondary;
       font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     :deep(.el-avatar) {
       flex: none;
-      border: 1px solid $border-lighter;
-      background: $bg-color-raised;
     }
   }
 
-  .platform-label {
-    color: $text-regular;
-    font-size: 12px;
+  .runtime-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 7px;
+
+    :deep(.el-tag) {
+      max-width: 100%;
+      height: 20px;
+      padding: 0 6px;
+      font-size: 10px;
+    }
+  }
+
+  .health-session-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .health-summary,
+  .health-detail {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    gap: 7px;
+    white-space: nowrap;
+  }
+
+  .health-summary :deep(.el-button),
+  .health-detail :deep(.el-button) {
+    height: 20px;
+    padding: 0;
+    font-size: 11px;
+  }
+
+  .health-separator {
+    width: 1px;
+    height: 12px;
+    background: $border-light;
+  }
+
+  .health-detail {
+    overflow: hidden;
+    color: $text-secondary;
+    font-size: 11px;
+
+    > span:first-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+
+  .health-detail-spacer {
+    flex: 1;
   }
 
   .status-value {
@@ -2578,7 +2722,14 @@ onBeforeUnmount(() => {
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
-    max-width: 360px;
+    max-width: 196px;
+  }
+
+  .capability-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
   }
 
   .capability-summary {
@@ -2590,12 +2741,12 @@ onBeforeUnmount(() => {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 2px 6px;
+    padding: 1px 5px;
     border: 1px solid $border-light;
     border-radius: 3px;
     background: $bg-color-raised;
     font-size: 11px;
-    line-height: 18px;
+    line-height: 17px;
     white-space: nowrap;
   }
 

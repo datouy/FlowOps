@@ -77,6 +77,9 @@ deploy/out/
 # ---- 本地演示/调试产物（截图、录屏、探针脚本输出，不进仓库）----
 .demo-artifacts/
 
+# ---- 抓包/回放产物（含会话数据，只留本地）----
+social-auto-upload-main/tools/out/
+
 # ---- keep empty runtime directories ----
 !social-auto-upload-main/cookies/.gitkeep
 !social-auto-upload-main/cookiesFile/.gitkeep

@@ -182,7 +182,9 @@ def stats(
                     continue
             if "messages" in existing:
                 try:
-                    row = conn.execute("SELECT MAX(created_at) FROM messages").fetchone()
+                    row = conn.execute(
+                        "SELECT MAX(COALESCE(sent_at,created_at)) FROM messages"
+                    ).fetchone()
                     data["latest_message_at"] = str(row[0] or "")
                 except sqlite3.DatabaseError:
                     pass

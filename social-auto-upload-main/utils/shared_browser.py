@@ -73,6 +73,23 @@ def _new_browser_id() -> str:
     return f"shared-browser-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 
+#: ``new_context`` 失败但错误指向"浏览器已关闭/断开"的特征。
+#: 命中任何一个就说明缓存里的分片实例是僵尸：``is_connected()`` 探活没拦住
+#: （崩溃、看门狗重启、跨循环关闭都可能造成），必须丢弃重启而不是报错。
+_CLOSED_ERROR_MARKERS = (
+    "target page, context or browser has been closed",
+    "has been closed",
+    "target closed",
+    "browser has been disconnected",
+    "connection closed",
+)
+
+
+def _browser_closed_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in _CLOSED_ERROR_MARKERS)
+
+
 def shard_count() -> int:
     try:
         value = int(os.environ.get("FLOWOPS_SHARED_BROWSER_SHARDS", "2") or 2)
@@ -170,19 +187,45 @@ async def account_context(
         channel=channel,
         shard=shard,
     )
+    options: dict[str, Any] = dict(fingerprint_options or {})
+    if proxy:
+        options["proxy"] = proxy
+    if storage_state:
+        options["storage_state"] = storage_state
+
     slot = acquire_browser_slot(account=Path(cookie_path).name)
     try:
-        options: dict[str, Any] = dict(fingerprint_options or {})
-        if proxy:
-            options["proxy"] = proxy
-        if storage_state:
-            options["storage_state"] = storage_state
         context = await browser.new_context(**options)
         if init_script:
             await context.add_init_script(script=init_script)
-    except Exception:
+    except Exception as exc:
         release_browser_slot(slot)
-        raise
+        if not _browser_closed_error(exc):
+            raise
+        # 缓存的分片实例已经僵死：is_connected() 探活没拦住，new_context 必失败。
+        # 丢弃缓存、重新拉起分片并重试一次，让"立即续期/复检/评论同步"自愈，
+        # 而不是把 TargetClosedError 一路抛给用户。
+        logger.warning(
+            "共享 Chromium 分片 {}/{} 已失效（{}），重启分片后重试",
+            shard + 1, shard_count(), exc,
+        )
+        _async_browsers.pop(shard, None)
+        browser = await get_browser(
+            playwright,
+            headless=headless,
+            args=args,
+            executable_path=executable_path,
+            channel=channel,
+            shard=shard,
+        )
+        slot = acquire_browser_slot(account=Path(cookie_path).name)
+        try:
+            context = await browser.new_context(**options)
+            if init_script:
+                await context.add_init_script(script=init_script)
+        except Exception:
+            release_browser_slot(slot)
+            raise
     with _CONTEXT_SLOTS_GUARD:
         _CONTEXT_SLOTS[id(context)] = slot
     return context
@@ -256,19 +299,43 @@ def account_context_sync(
     )
     from utils.browser_pool import acquire_browser_slot, release_browser_slot
 
+    options: dict[str, Any] = dict(fingerprint_options or {})
+    if proxy:
+        options["proxy"] = proxy
+    if storage_state:
+        options["storage_state"] = storage_state
+
     slot = acquire_browser_slot(account=Path(cookie_path).name)
     try:
-        options: dict[str, Any] = dict(fingerprint_options or {})
-        if proxy:
-            options["proxy"] = proxy
-        if storage_state:
-            options["storage_state"] = storage_state
         context = browser.new_context(**options)
         if init_script:
             context.add_init_script(script=init_script)
-    except Exception:
+    except Exception as exc:
         release_browser_slot(slot)
-        raise
+        if not _browser_closed_error(exc):
+            raise
+        # 同步分片同理：僵尸实例丢弃后重启重试一次。
+        logger.warning(
+            "共享 Chromium 分片 {}/{} 已失效（{}，sync），重启分片后重试",
+            shard + 1, shard_count(), exc,
+        )
+        _sync_browsers.pop(shard, None)
+        browser = get_browser_sync(
+            playwright,
+            headless=headless,
+            args=args,
+            executable_path=executable_path,
+            channel=channel,
+            shard=shard,
+        )
+        slot = acquire_browser_slot(account=Path(cookie_path).name)
+        try:
+            context = browser.new_context(**options)
+            if init_script:
+                context.add_init_script(script=init_script)
+        except Exception:
+            release_browser_slot(slot)
+            raise
     with _CONTEXT_SLOTS_GUARD:
         _CONTEXT_SLOTS[id(context)] = slot
     return context

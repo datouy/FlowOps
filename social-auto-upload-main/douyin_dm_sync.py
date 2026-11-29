@@ -15,6 +15,7 @@ import re
 import threading
 import time
 from bisect import bisect_right
+from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -293,7 +294,7 @@ SCAN_SCRIPT = r"""
       name_visible: visible,
       display_time: displayTime,
       preview: preview.slice(0, 300),
-      created_at: '',
+      sent_at: '',
       message_type: 0,
       is_from_me: false,
       is_recalled: false,
@@ -584,7 +585,7 @@ def _merge_douyin_user_details(
     if not isinstance(payload, dict):
         return 0
     added = 0
-    entries = payload.get("user_list")
+    entries = payload.get("user_list") or payload.get("data")
     if not isinstance(entries, list):
         return 0
     for index, entry in enumerate(entries):
@@ -596,30 +597,40 @@ def _merge_douyin_user_details(
             for key in ("user_id", "uid", "id")
             if _clean_text(entry.get(key), 160) or _clean_text(user.get(key), 160)
         ), "")
+        sec_uid = (
+            _clean_text(entry.get("sec_uid"), 180)
+            or _clean_text(user.get("sec_uid"), 180)
+        )
         requested_id = (
             _clean_text(requested_ids[index], 160)
             if requested_ids and index < len(requested_ids) else ""
         )
-        # The response carries the sec_uid that was requested.  Prefer it over
-        # positional correlation because the server may reorder user_list.
-        user_id = response_id or requested_id
+        # Conversation objects are keyed by peer_sec_uid, while the profile
+        # response also exposes numeric uid. Keep both aliases so either form
+        # can resolve the display name after future API changes.
+        identity_ids = {value for value in (response_id, sec_uid, requested_id) if value}
         nickname = next((
             _clean_text(user.get(key), 120)
             for key in ("nickname", "nick_name", "name")
             if _clean_text(user.get(key), 120)
         ), "")
-        avatar = next((
-            _safe_media_url(user.get(key))
-            for key in ("avatar_thumb", "avatar_medium", "avatar_larger", "avatar_uri")
-            if _safe_media_url(user.get(key))
-        ), "")
-        if not user_id or not nickname:
+        avatar = ""
+        for key in ("avatar_thumb", "avatar_medium", "avatar_larger", "avatar_uri", "avatar_small"):
+            value = user.get(key)
+            urls = value.get("url_list") if isinstance(value, dict) else []
+            avatar = next((_safe_media_url(url) for url in urls or [] if _safe_media_url(url)), "")
+            if not avatar:
+                avatar = _safe_media_url(value)
+            if avatar:
+                break
+        if not identity_ids or not nickname:
             continue
-        previous = target.get(user_id) or {}
-        target[user_id] = {
-            "nickname": nickname,
-            "avatar": avatar or previous.get("avatar") or "",
-        }
+        for identity_id in identity_ids:
+            previous = target.get(identity_id) or {}
+            target[identity_id] = {
+                "nickname": nickname,
+                "avatar": avatar or previous.get("avatar") or "",
+            }
         added += 1
     return added
 
@@ -642,7 +653,7 @@ def _history_marker_key(account_name: str, cid: str) -> str:
 
 def _history_signature(row: dict) -> str:
     values = "|".join(str(row.get(key) or "") for key in (
-        "cid", "display_time", "preview", "created_at", "message_type", "unread"
+        "cid", "display_time", "preview", "sent_at", "message_type", "unread"
     ))
     return hashlib.sha1(values.encode("utf-8")).hexdigest()
 
@@ -833,7 +844,11 @@ def _window_label(hours: int) -> str:
 def _display_time_to_text(value: str) -> str:
     label = _clean_text(value, 40)
     now = datetime.now()
-    if not label or label == "刚刚":
+    # 没有时间标签时不能伪造“当前时刻”：否则无时间节点的消息每轮同步
+    # 都会漂到时间线末尾，旧消息被刷成“刚刚收到”。空标签表示未知时间。
+    if not label:
+        return ""
+    if label == "刚刚":
         return now.strftime("%Y-%m-%d %H:%M:%S")
     # 抖音会按时段显示时间，例如"凌晨 00:02 / 早上 8:15 / 下午 3:20 /
     # 晚上 9:40"。这些是真实时间标签，不能落进兜底——兜底返回当前时刻
@@ -912,7 +927,9 @@ def _display_time_to_text(value: str) -> str:
             return value.strftime("%Y-%m-%d %H:%M:%S")
         except ValueError:
             pass
-    return now.strftime("%Y-%m-%d %H:%M:%S")
+    # 解析不出真实时间就返回空串，交给上层按“无时间”处理，而不是伪造成
+    # “当前时刻”参与排序、去重和展示。
+    return ""
 
 
 async def _select_dm_tab(page, label: str) -> tuple[str, bool]:
@@ -1190,10 +1207,20 @@ def _merge_history_batches(batches: list[list[dict]]) -> list[dict]:
     区会出现两次：一份贴着时间节点、一份（位于窗口顶部）拿不到时间。
     保留带时间的那份，避免"有时间/无时间"两份指纹不同导致重复入库。
     """
-    chosen: dict[tuple, dict] = {}
-    for batch in batches:
+    def keyed(batch: list[dict]) -> list[tuple[tuple, dict]]:
+        occurrences: dict[tuple, int] = {}
+        result = []
         for item in batch:
-            key = _history_batch_key(item)
+            base = _history_batch_key(item)
+            occurrence = occurrences.get(base, 0)
+            occurrences[base] = occurrence + 1
+            result.append(((base, occurrence), item))
+        return result
+
+    keyed_batches = [keyed(batch) for batch in batches]
+    chosen: dict[tuple, dict] = {}
+    for batch in keyed_batches:
+        for key, item in batch:
             current = chosen.get(key)
             if current is None:
                 chosen[key] = item
@@ -1201,9 +1228,9 @@ def _merge_history_batches(batches: list[list[dict]]) -> list[dict]:
                     _clean_text(item.get("display_time"), 40):
                 chosen[key] = item
     ordered: list[dict] = []
-    for batch in reversed(batches):
-        for item in batch:
-            if chosen.get(_history_batch_key(item)) is item:
+    for batch in reversed(keyed_batches):
+        for key, item in batch:
+            if chosen.get(key) is item:
                 ordered.append(item)
     return ordered
 
@@ -1248,6 +1275,12 @@ def _history_items(row: dict, history: list[dict], account: dict,
                    hours: int = 0) -> list[dict]:
     cid = str(row.get("cid") or "")
     user_id = _stable_user_id(cid)
+    raw_conversation_id = _clean_text(
+        row.get("api_conversation_id") or row.get("raw_conversation_id"), 200,
+    )
+    conversation_type = int(row.get("conversation_type") or 0)
+    conversation_short_id = _clean_text(row.get("conversation_short_id"), 80)
+    peer_user_id = _clean_text(row.get("peer_user_id"), 160)
     nickname = _display_name(row)
     unread = max(0, int(row.get("unread") or 0))
     is_group = bool(row.get("is_group"))
@@ -1260,16 +1293,17 @@ def _history_items(row: dict, history: list[dict], account: dict,
     try:
         with dm_ops.get_conn() as conn:
             rows_out = conn.execute(
-                """SELECT content, created_at FROM messages
+                """SELECT content, COALESCE(sent_at,created_at) AS sent_at FROM messages
                    WHERE platform='抖音' AND account=? AND external_user_id=?
-                     AND direction='outbound' AND created_at >= datetime('now','-2 days')""",
+                     AND direction='outbound'
+                     AND COALESCE(sent_at,created_at) >= datetime('now','-2 days')""",
                 (_account_name(account), user_id),
             ).fetchall()
         for item in rows_out:
             text = str(item["content"] or "")
             if not text:
                 continue
-            own_outbound_keys.add((text, str(item["created_at"] or "")[:16]))
+            own_outbound_keys.add((text, str(item["sent_at"] or "")[:16]))
             own_outbound_texts.add(text)
     except Exception:
         pass
@@ -1278,7 +1312,7 @@ def _history_items(row: dict, history: list[dict], account: dict,
     inbound_seen = 0
     cutoff = _window_cutoff(hours)
     result = []
-    for item in history:
+    for history_index, item in enumerate(history):
         text = _clean_text(item.get("text"), 4000)
         media_type = _clean_text(item.get("media_type"), 20)
         media_url = _safe_media_url(item.get("media_url"))
@@ -1305,30 +1339,31 @@ def _history_items(row: dict, history: list[dict], account: dict,
         # 但作为修正目标会把已入库消息的时间每轮刷成同步时刻，导致历史
         # 消息永远漂在时间线末尾。状态判定仍视其为有效时间（确实是新
         # 消息），身份与修正则走无时间通道。
-        time_reliable = bool(raw_display_time) and raw_display_time != "刚刚"
+        platform_sequence = _clean_text(item.get("platform_sequence"), 160)
+        time_reliable = bool(platform_sequence) or (
+            bool(raw_display_time) and raw_display_time != "刚刚"
+        )
         has_time = bool(raw_display_time)
         display_time = raw_display_time
-        created_at_hint = _clean_text(item.get("created_at"), 40)
-        if not display_time:
-            # 新类型消息气泡本身不带时间；回退到会话列表的最后消息时间，
-            # 仅用于展示排序，不参与消息身份指纹（见下方 has_time 分支）。
-            display_time = _clean_text(row.get("display_time"), 40)
-        created_at = created_at_hint or _display_time_to_text(display_time)
-        stamp = _history_time(created_at_hint or display_time)
+        sent_at_hint = _clean_text(item.get("sent_at"), 40)
+        sent_at = sent_at_hint or (
+            _display_time_to_text(display_time) if time_reliable else ""
+        )
+        stamp = _history_time(sent_at_hint or display_time)
         if cutoff and stamp and stamp < cutoff:
             continue
         if direction == "inbound" and text:
             # 自己发出的消息被回收节点丢掉 is-me- 标记后会变成入站副本。
             # 同一分钟已有相同内容的 outbound，或无时间节点但内容完全撞上
             # 自己近期发过的消息时，判定为方向鬼影，直接丢弃。
-            if (text, str(created_at or "")[:16]) in own_outbound_keys:
+            if (text, str(sent_at or "")[:16]) in own_outbound_keys:
                 continue
             if not time_reliable and text in own_outbound_texts:
                 continue
         if direction == "outbound":
             # 本批刚处理的 outbound 也要实时参与鬼影比对：入库前的数据库
             # 查询看不到它们，同批内紧跟其后的 inbound 镜像会漏拦。
-            own_outbound_keys.add((text, str(created_at or "")[:16]))
+            own_outbound_keys.add((text, str(sent_at or "")[:16]))
             own_outbound_texts.add(text)
         marker = "outbound" if direction == "outbound" else ""
         # 抖音虚拟列表会在滚动边界丢失消息前面的时间节点。没有真实时间节点时
@@ -1341,7 +1376,8 @@ def _history_items(row: dict, history: list[dict], account: dict,
                 fingerprint = "|".join((cid, "unparseable-content", marker))
             elif not time_reliable:
                 fingerprint = "|".join((
-                    cid, "notime", text, marker, media_type, media_url,
+                    cid, "notime", str(history_index), text, marker,
+                    media_type, media_url,
                 ))
             else:
                 fingerprint = "|".join((cid, display_time, "7", text, marker, media_url))
@@ -1376,20 +1412,31 @@ def _history_items(row: dict, history: list[dict], account: dict,
             "direction": direction,
             "status": status,
             "delivery_status": "received" if direction == "inbound" else "sent",
-            "created_at": created_at,
+            "sent_at": sent_at or None,
+            "sort_order": history_index,
+            "order_source": _clean_text(item.get("order_source"), 40) or (
+                "platform_sequence" if item.get("is_api_message") else "dom_order"
+            ),
+            "raw_conversation_id": raw_conversation_id,
+            "conversation_type": conversation_type,
+            "conversation_short_id": conversation_short_id,
+            "peer_user_id": peer_user_id,
+            "platform_sequence": platform_sequence,
+            "client_message_id": _clean_text(item.get("client_message_id"), 160),
+            "time_source": _clean_text(item.get("time_source"), 40) or "douyin_dom_history",
             "auto_reply": False,
             "intent": dm_ops.detect_intent(text) if direction == "inbound" else "low",
             "media_type": media_type,
             "media_url": media_url,
             "media_thumb_url": media_thumb_url,
-            "_time_unreliable": not time_reliable and not created_at_hint,
+            "_time_unreliable": not time_reliable and not sent_at_hint,
         })
     if is_group:
         # 方向鬼影兜底：同一时间线里自己发出的内容后面紧跟一条同内容的
         # inbound（回收节点丢标记的典型形态），直接丢弃 inbound，宁可漏
         # 收一条客户撞车回复，也不能让脏数据入库。
         batch_outbound_keys = {
-            (item["content"], str(item["created_at"] or "")[:16])
+            (item["content"], str(item["sent_at"] or "")[:16])
             for item in result if item["direction"] == "outbound"
         }
         batch_outbound_texts = {
@@ -1401,34 +1448,37 @@ def _history_items(row: dict, history: list[dict], account: dict,
             if not (
                 item["direction"] == "inbound"
                 and (
-                    (item["content"], str(item["created_at"] or "")[:16])
+                    (item["content"], str(item["sent_at"] or "")[:16])
                     in batch_outbound_keys
                     or (item.get("_time_unreliable")
                         and item["content"] in batch_outbound_texts)
                 )
             )
         ]
-    # DOM 节点顺序就是消息的真实先后。没有时间节点的消息不能拿"会话
-    # 列表最后消息时间"回退，否则整段卡片消息会被推到最后、顺序错位。
-    # 沿时间线依次排放：无时间消息继承上一条的时间；位于最前、还没有
-    # 任何时间锚点的消息借用后面第一条真实时间，保证排序稳定不越界。
+    # Keep unknown-time messages.  ``sort_at`` borrows the nearest known time
+    # solely as an ordering anchor; ``sent_at`` stays empty so the UI never
+    # presents an invented timestamp.
     ordered: list[dict] = []
     pending: list[dict] = []
     last_time = ""
-    for item in result:
-        if item.get("_time_unreliable"):
+    for order_index, item in enumerate(result):
+        item["sort_order"] = order_index
+        if not item.get("sent_at"):
             if last_time:
-                item["created_at"] = last_time
+                item["sort_at"] = last_time
                 ordered.append(item)
             else:
                 pending.append(item)
             continue
-        last_time = str(item.get("created_at") or "")
+        last_time = str(item.get("sent_at") or "")
         for waiting in pending:
-            waiting["created_at"] = last_time
+            waiting["sort_at"] = last_time
         ordered.extend(pending)
         pending.clear()
+        item["sort_at"] = last_time
         ordered.append(item)
+    for waiting in pending:
+        waiting["sort_at"] = last_time or None
     ordered.extend(pending)
     return ordered
 
@@ -1436,13 +1486,23 @@ def _history_items(row: dict, history: list[dict], account: dict,
 def _api_history_entries(messages: list[dict]) -> list[dict]:
     """Translate decoded IM messages to the existing history-ingest shape."""
     result = []
-    for message in messages:
+    for index, message in enumerate(messages):
         media_type = _clean_text(message.get("media_type"), 20)
         result.append({
             "text": _clean_text(message.get("text"), 4000),
             "direction": message.get("direction") or "inbound",
-            "display_time": _clean_text(message.get("created_at"), 40),
-            "created_at": _clean_text(message.get("created_at"), 40),
+            "display_time": _clean_text(message.get("sent_at"), 40),
+            "sent_at": _clean_text(message.get("sent_at"), 40),
+            "time_source": "douyin_im_history",
+            "sort_order": index,
+            "order_source": "platform_sequence",
+            "raw_conversation_id": _clean_text(message.get("conversation_id"), 200),
+            "conversation_type": int(message.get("conversation_type") or 0),
+            "conversation_short_id": _clean_text(
+                message.get("conversation_short_id"), 80,
+            ),
+            "platform_sequence": _clean_text(message.get("platform_sequence"), 160),
+            "client_message_id": _clean_text(message.get("client_message_id"), 160),
             "external_message_id": _clean_text(
                 message.get("external_message_id"), 160,
             ),
@@ -1454,6 +1514,38 @@ def _api_history_entries(messages: list[dict]) -> list[dict]:
             "is_api_message": True,
         })
     return result
+
+
+_TS_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
+
+def _trim_history_before(row: dict, cutoff: str) -> int:
+    """裁掉游标之前的历史条目，返回裁掉的条数。
+
+    只处理两边都能按 ``YYYY-MM-DD HH:MM:SS`` 解析的时间：格式不认识就一条都
+    不动——宁可多跑一次重复入库，也不能因为时间格式差异把消息吞掉。
+    每个会话至少保留最新一条，预览和未读数才不会断。
+    """
+    if not _TS_PATTERN.match(str(cutoff or "")):
+        return 0
+    history = row.get("history") or []
+    if not history:
+        return 0
+    kept = []
+    for entry in history:
+        sent_at = str(entry.get("sent_at") or "")
+        if not _TS_PATTERN.match(sent_at) or sent_at >= cutoff:
+            kept.append(entry)
+    if not kept:
+        kept = history[-1:]
+    dropped = len(history) - len(kept)
+    if dropped:
+        row["history"] = kept
+    return dropped
+
+
+def _count_unknown_time_items(items: list[dict]) -> int:
+    return sum(1 for item in items if not item.get("sent_at"))
 
 
 def _api_conversation_name(
@@ -1511,10 +1603,25 @@ def _ensure_douyin_browser_loop():
     return _douyin_browser_loop
 
 
-def _run_douyin_browser_coroutine(coro):
+def _run_douyin_browser_coroutine(coro, timeout: float | None = None):
+    """在共享浏览器 loop 上跑协程并**带超时**等待。
+
+    以前是 ``future.result()`` 无超时：只要 loop 被别的活占住（实测快轮询
+    跑过 423 秒），这次调用就无限挂起，而且它握着账号租约不放——后面所有
+    发送全部「正被其他任务占用」。这里必须给上限，超时就取消并抛错。
+    """
     loop = _ensure_douyin_browser_loop()
     future = asyncio.run_coroutine_threadsafe(coro, loop)
-    return future.result()
+    if timeout is None:
+        try:
+            timeout = max(30.0, float(os.environ.get("FLOWOPS_DM_SEND_TIMEOUT", "120") or 120))
+        except ValueError:
+            timeout = 120.0
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeout:
+        future.cancel()
+        raise SyncError(f"抖音浏览器通道等待超时（{timeout:.0f}s），已放弃本次发送，请重试")
 
 
 def probe_dm_readable_sync(account: dict, wait_seconds: int = 75) -> dict:
@@ -1702,7 +1809,9 @@ async def _ensure_douyin_playwright():
     return playwright
 
 
-async def _get_douyin_session(account: dict, quick: bool) -> tuple[str, dict]:
+async def _get_douyin_session(
+    account: dict, quick: bool, *, need_list: bool = True,
+) -> tuple[str, dict]:
     cookie_path = Path(str(account.get("cookie_path") or ""))
     if not credential_exists(cookie_path):
         raise SyncError("抖音 Cookie 文件不存在，请重新登录账号")
@@ -1751,7 +1860,11 @@ async def _get_douyin_session(account: dict, quick: bool) -> tuple[str, dict]:
     user_details: dict[str, dict] = {}
 
     async def _capture_user_detail(response):
-        if "/aweme/v1/creator/im/user_detail/" not in str(response.url):
+        response_url = str(response.url)
+        if not any(marker in response_url for marker in (
+            "/aweme/v1/creator/im/user_detail/",
+            "/aweme/v1/web/im/user/info/",
+        )):
             return
         try:
             if not response.ok:
@@ -1774,33 +1887,41 @@ async def _get_douyin_session(account: dict, quick: bool) -> tuple[str, dict]:
             await page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=45000)
         except PlaywrightTimeoutError as exc:
             raise SyncError("抖音创作者中心加载超时，请检查网络或稍后重试") from exc
-        await page.wait_for_timeout(700 if quick else 1500)
-        if await _page_is_login(page):
-            raise SyncError("抖音登录已失效，请重新登录并更新 Cookie")
-        # P0-4：走远端适配包有序候选，本地回退；全失败自动打 Drift 包
-        try:
-            import selector_adapters as _ad
-            await _ad.wait_first_visible_async(page, "douyin", 12000)
-        except Exception as _ad_exc:
-            # 适配包在慢网络下可能在会话行刚渲染时先超时并生成 Drift 包。
-            # 再给当前页面一个本地等待机会；只有列表仍不可用才向上报错。
+        if not need_list:
+            # 发送专用：只要能发同源 fetch 就行，**不等会话列表 DOM 渲染**。
+            # 同步路径要等列表（适配器 12s + 兜底 25s），发送路径用不着，
+            # 那段时间正是「点发送后干等一分多钟」的主要来源。
+            if any(marker in (page.url or "").lower() for marker in ("/login", "passport", "website-login")):
+                raise SyncError("抖音登录已失效，请重新登录并更新 Cookie")
+            await page.wait_for_timeout(150)
+        else:
+            await page.wait_for_timeout(700 if quick else 1500)
+            if await _page_is_login(page):
+                raise SyncError("抖音登录已失效，请重新登录并更新 Cookie")
+            # P0-4：走远端适配包有序候选，本地回退；全失败自动打 Drift 包
             try:
-                await page.wait_for_selector(
-                    "[data-e2e=\"conversation-item\"], .semi-list-item", state="visible", timeout=25000,
-                )
-            except PlaywrightTimeoutError:
-                if await _page_is_login(page):
-                    raise SyncError("抖音登录已失效，请重新登录并更新 Cookie")
-                body = ""
+                import selector_adapters as _ad
+                await _ad.wait_first_visible_async(page, "douyin", 12000)
+            except Exception as _ad_exc:
+                # 适配包在慢网络下可能在会话行刚渲染时先超时并生成 Drift 包。
+                # 再给当前页面一个本地等待机会；只有列表仍不可用才向上报错。
                 try:
-                    body = await page.locator("body").inner_text(timeout=5000)
-                except Exception:
-                    pass
-                if not any(marker in body for marker in ("私信", "暂无消息", "暂无会话")):
-                    raise SyncError("未能读取抖音私信列表，页面可能改版或加载失败") from _ad_exc
-        await page.wait_for_timeout(300 if quick else 1200)
-        if await _page_is_login(page):
-            raise SyncError("抖音登录已失效，请重新登录并更新 Cookie")
+                    await page.wait_for_selector(
+                        "[data-e2e=\"conversation-item\"], .semi-list-item", state="visible", timeout=25000,
+                    )
+                except PlaywrightTimeoutError:
+                    if await _page_is_login(page):
+                        raise SyncError("抖音登录已失效，请重新登录并更新 Cookie")
+                    body = ""
+                    try:
+                        body = await page.locator("body").inner_text(timeout=5000)
+                    except Exception:
+                        pass
+                    if not any(marker in body for marker in ("私信", "暂无消息", "暂无会话")):
+                        raise SyncError("未能读取抖音私信列表，页面可能改版或加载失败") from _ad_exc
+            await page.wait_for_timeout(300 if quick else 1200)
+            if await _page_is_login(page):
+                raise SyncError("抖音登录已失效，请重新登录并更新 Cookie")
     except Exception:
         try:
             await context.close()
@@ -1951,6 +2072,12 @@ async def _scan_douyin_in_browser(
             _clean_text(row.get("name"), 120): row
             for row in data if _clean_text(row.get("name"), 120)
         }
+        # 会话对象一般不带昵称，按 peer id 与 DOM 行对齐才可靠。
+        dom_by_peer: dict[str, dict] = {}
+        for row in data:
+            peer = _stable_user_id(str(row.get("cid") or ""))
+            if peer:
+                dom_by_peer.setdefault(peer, row)
         pending_unread = _pending_conversation_unread(account_name)
         seen_history_users: set[str] = set()
 
@@ -1965,7 +2092,6 @@ async def _scan_douyin_in_browser(
                 })
 
         api_rows: list[dict] = []
-        matched_dom_cids: set[str] = set()
         user_details = session.get("user_details") or {}
         last_success = _last_account_success(account)
         last_success_ms = int(last_success.timestamp() * 1000) if last_success else 0
@@ -1982,8 +2108,27 @@ async def _scan_douyin_in_browser(
             "api_error_samples": [],
         })
         try:
-            client = douyin_im_api.DouyinImClient(page)
-            normal = await client.list_conversations(limit=limit)
+            # 指纹里的 screen / timezone / platform 要喂给 IM 客户端，
+            # 否则 field15 会带宿主机真实屏幕，和账号设备身份漂移。
+            try:
+                from utils.account_fingerprint import fingerprint_for_storage
+
+                _im_fingerprint = fingerprint_for_storage(
+                    str(account.get("cookie_path") or "")
+                )
+            except Exception:
+                _im_fingerprint = None
+            client = douyin_im_api.DouyinImClient(page, fingerprint=_im_fingerprint)
+            # 2043 一次拿回全量会话 + 消息（带真实毫秒时间戳），比逐会话 301 省几十次请求。
+            bundle = await client.fetch_init_bundle()
+            normal = (bundle.get("conversations") or [])[:limit]
+            bundle_messages = bundle.get("messages") or []
+            messages_by_conversation: dict[str, list[dict]] = {}
+            for message in bundle_messages:
+                messages_by_conversation.setdefault(
+                    str(message.get("conversation_id") or ""), []
+                ).append(message)
+            timings["api_bundle_messages"] = len(bundle_messages)
             remaining = max(0, limit - len(normal))
             strangers = (
                 await client.list_stranger_conversations(limit=remaining)
@@ -1996,7 +2141,8 @@ async def _scan_douyin_in_browser(
                     str(conversation.get("peer_sec_uid") or ""),
                 ) or {}
                 nickname = _api_conversation_name(conversation, user_details, None)
-                dom_row = dom_by_name.get(nickname)
+                peer_id = _clean_text(conversation.get("peer_user_id"), 160)
+                dom_row = dom_by_peer.get(peer_id) or dom_by_name.get(nickname)
                 if not dom_row:
                     recent = (conversation.get("recent_messages") or [{}])[-1]
                     recent_text = _clean_text(recent.get("text"), 300)
@@ -2022,9 +2168,15 @@ async def _scan_douyin_in_browser(
                     # Even when the message was read on another device, a
                     # recently updated conversation must still be reconciled.
                     should_fetch = latest_time_ms >= last_success_ms - 10 * 60 * 1000
-                messages: list[dict] = []
+                messages: list[dict] = list(
+                    messages_by_conversation.get(
+                        str(conversation.get("conversation_id") or ""), []
+                    )
+                )
                 fetch_error = ""
-                if should_fetch:
+                # 首屏消息够用（快速轮询）就省掉逐会话请求；深扫才补全历史。
+                need_history = should_fetch and (deep_scan or not messages)
+                if need_history:
                     timings["history_attempted"] += 1
                     timings["api_message_requests"] += 1
                     failure_row = dom_row or {
@@ -2074,10 +2226,7 @@ async def _scan_douyin_in_browser(
                 }
                 ordered_messages = sorted(
                     merged_messages.values(),
-                    key=lambda message: (
-                        int(message.get("created_time_ms") or 0),
-                        str(message.get("external_message_id") or ""),
-                    ),
+                    key=douyin_im_api.message_order_key,
                 )
                 history = _api_history_entries(ordered_messages)
                 if not should_fetch and not history:
@@ -2107,9 +2256,10 @@ async def _scan_douyin_in_browser(
                     "name": nickname,
                     "name_visible": True,
                     "avatar": _safe_media_url(profile.get("avatar")),
-                    "display_time": _clean_text(latest.get("created_at"), 40),
+                    "display_time": _clean_text(latest.get("sent_at"), 40),
                     "preview": latest_text,
-                    "created_at": _clean_text(latest.get("created_at"), 40),
+                    "sent_at": _clean_text(latest.get("sent_at"), 40),
+                    "time_source": "douyin_im",
                     "message_type": int(latest.get("message_type") or 0),
                     "is_from_me": latest.get("direction") == "outbound",
                     "is_recalled": False,
@@ -2119,10 +2269,18 @@ async def _scan_douyin_in_browser(
                     "history": history,
                     "history_source": "im_api",
                     "api_conversation_id": str(conversation.get("conversation_id") or ""),
+                    "conversation_type": int(conversation.get("conversation_type") or 0),
+                    "conversation_short_id": str(conversation.get("conversation_short_id") or ""),
+                    "peer_user_id": peer_id,
                 }
                 api_rows.append(row)
-                if dom_row and dom_row.get("dom_cid"):
-                    matched_dom_cids.add(str(dom_row["dom_cid"]))
+                dm_ops.update_contact_conversation_identity(
+                    "抖音", account_name, _stable_user_id(cid),
+                    raw_conversation_id=str(conversation.get("conversation_id") or ""),
+                    conversation_type=int(conversation.get("conversation_type") or 0),
+                    conversation_short_id=str(conversation.get("conversation_short_id") or ""),
+                    peer_user_id=peer_id,
+                )
         except Exception as exc:
             timings["transport"] = "dom_fallback"
             timings["api_errors"] += 1
@@ -2132,10 +2290,12 @@ async def _scan_douyin_in_browser(
                     "reason": str(exc)[:200],
                 })
         if api_rows:
-            data = api_rows + [
-                row for row in data
-                if str(row.get("dom_cid") or "") not in matched_dom_cids
-            ]
+            # The IM API is the only source that carries the real millisecond
+            # timestamp.  Once it returned usable conversations, do not append
+            # unmatched DOM rows: those rows often show stale names/previews and
+            # cannot provide a reliable message time, so they would be fetched
+            # and ingested under the wrong contact or at the sync instant.
+            data = api_rows
 
         for row in data:
             try:
@@ -2217,6 +2377,107 @@ def _scan_douyin(
     )
 
 
+async def _send_douyin_text_in_warm_session(
+    account: dict, text: str, client_message_id: str,
+    *, raw_conversation_id: str = "", conversation_type: int = 0,
+    conversation_short_id: str = "", peer_user_id: str = "",
+    external_user_id: str = "", nickname: str = "", dry_run: bool = False,
+) -> dict:
+    """Send through the same warm browser/IM session used for receiving."""
+    # ── 直发优先：不碰浏览器 ───────────────────────────────────────────────
+    # 只要凭据里有 cookie，就能走「初始化拿 ticket → 发送」两次 HTTP，通常 1~2 秒。
+    # 这条路失败（凭据缺失/连接不通）才回退下面的浏览器路径。
+    # 注意：服务端明确拒绝（DouyinImApiError）不吞，避免回退出重复发送。
+    if not dry_run and raw_conversation_id:
+        try:
+            from douyin_im_direct import DirectSendUnavailable, send_text_direct
+
+            contact_info = {
+                "external_conversation_id": raw_conversation_id,
+                "conversation_type": int(conversation_type or 0),
+                "conversation_short_id": conversation_short_id,
+            }
+            result = await asyncio.to_thread(
+                send_text_direct, account, contact_info, text, client_message_id,
+            )
+            logger.info("抖音私信走直发通道完成 {}", raw_conversation_id)
+            return result
+        except DirectSendUnavailable as exc:
+            logger.info("抖音直发通道不可用，回退浏览器路径: {}", exc)
+
+    # need_list=False：发送只需要能发同源 fetch 的页面，不等会话列表渲染，
+    # 否则每发一条都要额外等 12~37 秒的列表等待。
+    _key, session = await _get_douyin_session(account, quick=True, need_list=False)
+    page = session["page"]
+
+    try:
+        from utils.account_fingerprint import fingerprint_for_storage
+
+        fingerprint = fingerprint_for_storage(str(account.get("cookie_path") or ""))
+    except Exception:
+        fingerprint = None
+    client = douyin_im_api.DouyinImClient(page, fingerprint=fingerprint)
+    await client.ensure_identity()
+    conversations = await client.list_conversations(limit=500)
+    target = None
+    for conversation in conversations:
+        conversation_id = str(conversation.get("conversation_id") or "")
+        if raw_conversation_id and conversation_id == raw_conversation_id:
+            target = conversation
+            break
+        if peer_user_id and str(conversation.get("peer_user_id") or "") == peer_user_id:
+            target = conversation
+            break
+        group_id = "dy-group-" + hashlib.sha1(conversation_id.encode("utf-8")).hexdigest()[:20]
+        if external_user_id and group_id == external_user_id:
+            target = conversation
+            break
+        if nickname and _api_conversation_name(conversation, {}, None) == nickname:
+            target = conversation
+            break
+    if target is None:
+        raise SyncError("未找到对应的抖音原始会话，请先同步一次私信")
+    if raw_conversation_id:
+        target["conversation_id"] = raw_conversation_id
+    if conversation_type:
+        target["conversation_type"] = conversation_type
+    if conversation_short_id:
+        target["conversation_short_id"] = conversation_short_id
+    if peer_user_id:
+        target["peer_user_id"] = peer_user_id
+    if dry_run:
+        ticket = await client.get_conversation_ticket(target)
+        return {
+            "dry_run": True,
+            "ticket_received": bool(ticket),
+            "raw_conversation_id": str(target.get("conversation_id") or ""),
+            "conversation_type": int(target.get("conversation_type") or 0),
+            "conversation_short_id": str(target.get("conversation_short_id") or ""),
+            "peer_user_id": str(target.get("peer_user_id") or ""),
+            "transport": "douyin-im-api",
+        }
+    result = await client.send_text(target, text, client_message_id)
+    result.update({
+        "raw_conversation_id": str(target.get("conversation_id") or ""),
+        "conversation_type": int(target.get("conversation_type") or 0),
+        "conversation_short_id": str(target.get("conversation_short_id") or ""),
+        "peer_user_id": str(target.get("peer_user_id") or ""),
+    })
+    session["last_used_at"] = time.monotonic()
+    return result
+
+
+def send_douyin_text_sync(
+    account: dict, text: str, client_message_id: str, *, dry_run: bool = False,
+    **target,
+) -> dict:
+    return _run_douyin_browser_coroutine(
+        _send_douyin_text_in_warm_session(
+            account, text, client_message_id, dry_run=dry_run, **target,
+        )
+    )
+
+
 
 
 def _row_to_item(row: dict, account: dict, history_hours: int = 0) -> tuple[dict | None, str]:
@@ -2263,17 +2524,17 @@ def _row_to_item(row: dict, account: dict, history_hours: int = 0) -> tuple[dict
             }
             text = _unavailable_media_text(labels.get(message_type, "other"))
 
-    created_at = _parse_iso(row.get("created_at"))
+    sent_at_dt = _parse_iso(row.get("sent_at"))
     display_time = _clean_text(row.get("display_time"), 40)
-    created_at_text = _platform_time_text(row.get("created_at"))
-    if not created_at_text and display_time:
-        created_at_text = _display_time_to_text(display_time)
-    if history_hours and created_at and not unread:
-        age = datetime.now(timezone.utc) - created_at
+    sent_at = _platform_time_text(row.get("sent_at"))
+    if not sent_at and display_time:
+        sent_at = _display_time_to_text(display_time)
+    if history_hours and sent_at_dt and not unread:
+        age = datetime.now(timezone.utc) - sent_at_dt
         if age > timedelta(hours=history_hours):
             return None, f"超出近 {_window_label(history_hours)}"
     fingerprint = "|".join((
-        str(row.get("cid") or ""), str(row.get("created_at") or display_time),
+        str(row.get("cid") or ""), str(row.get("sent_at") or display_time),
         str(message_type), text,
     ))
     if text == UNPARSEABLE_CONTENT:
@@ -2308,8 +2569,14 @@ def _row_to_item(row: dict, account: dict, history_hours: int = 0) -> tuple[dict
         ) if not from_me else "read",
         "intent": dm_ops.detect_intent(text) if allow_auto_reply else "low",
     }
-    if created_at_text:
-        result["created_at"] = created_at_text
+    if sent_at:
+        result["sent_at"] = sent_at
+        result["time_source"] = "douyin_dom"
+    else:
+        # 列表行拿不到真实时间（无 ISO 时间、相对标签也解析不出）时，
+        # 标记为不可靠：下游会用历史记录 / IM 接口的时间回填，而不是用
+        # 同步时刻伪造，否则这批消息每轮都会漂到时间线末尾。
+        result["_time_unreliable"] = True
     result.update({
         "media_type": media_type,
         "media_url": _safe_media_url(row.get("media_url")),
@@ -2329,6 +2596,8 @@ def _reconcile_preview_times(items: list[dict], account: dict) -> int:
             # 权威历史自身时间不可靠（“刚刚”/无时间节点回退），不能拿它
             # 去刷预览时间，否则预览也会跟着每轮漂移。
             continue
+        if not item.get("sent_at"):
+            continue
         key = (
             str(item.get("external_user_id") or ""),
             str(item.get("direction") or ""),
@@ -2342,9 +2611,10 @@ def _reconcile_preview_times(items: list[dict], account: dict) -> int:
     account_name = _account_name(account)
     with dm_ops.get_conn() as conn:
         for (user_id, direction, content), history_items in by_message.items():
-            history_items.sort(key=lambda value: value.get("created_at") or "")
-            stamps = [item.get("created_at") or "" for item in history_items]
-            previews = conn.execute("""SELECT id,created_at FROM messages
+            history_items.sort(key=lambda value: value.get("sent_at") or "")
+            stamps = [item.get("sent_at") or "" for item in history_items]
+            previews = conn.execute("""SELECT id,COALESCE(sent_at,created_at) AS sent_at
+                FROM messages
                 WHERE platform='抖音' AND account=? AND external_user_id=?
                   AND direction=? AND content=?
                   AND source_content LIKE '抖音创作者中心私信同步%'
@@ -2352,24 +2622,24 @@ def _reconcile_preview_times(items: list[dict], account: dict) -> int:
                 account_name, user_id, direction, content,
             )).fetchall()
             for preview in previews:
-                if str(preview["created_at"] or "") in set(stamps):
+                if str(preview["sent_at"] or "") in set(stamps):
                     # 预览时间已经是任一权威候选值时不再刷写，避免同一会话
                     # 两条同内容历史消息（时间相差 1 分钟）每轮互相拉扯翻转。
                     continue
-                index = bisect_right(stamps, str(preview["created_at"] or "")) - 1
+                index = bisect_right(stamps, str(preview["sent_at"] or "")) - 1
                 if index < 0:
                     continue
                 authoritative = history_items[index]
-                if str(preview["created_at"] or "") == authoritative.get("created_at"):
+                if str(preview["sent_at"] or "") == authoritative.get("sent_at"):
                     continue
                 repaired.append((
-                    preview["id"], authoritative.get("created_at"),
+                    preview["id"], authoritative.get("sent_at"),
                     authoritative.get("external_message_id"),
                     authoritative.get("source_content"),
                 ))
-    for message_id, created_at, external_message_id, source_content in repaired:
+    for message_id, sent_at, external_message_id, source_content in repaired:
         dm_ops.repair_message_timestamp(
-            message_id, created_at,
+            message_id, sent_at,
             external_message_id=external_message_id,
             source_content=source_content,
         )
@@ -2393,18 +2663,19 @@ def _reconcile_media_placeholders(items: list[dict], account: dict) -> int:
         for item in authoritative:
             user_id = str(item.get("external_user_id") or "")
             direction = str(item.get("direction") or "inbound")
-            created_at = str(item.get("created_at") or "")
-            if not user_id or not created_at:
+            sent_at = str(item.get("sent_at") or "")
+            if not user_id or not sent_at:
                 continue
-            rows = conn.execute("""SELECT id,content,created_at FROM messages
+            rows = conn.execute("""SELECT id,content,
+                    COALESCE(sent_at,created_at) AS sent_at FROM messages
                 WHERE platform='抖音' AND account=? AND external_user_id=?
                   AND direction=? ORDER BY id DESC""", (
                 account_name, user_id, direction,
             )).fetchall()
-            minute = created_at[:16]
+            minute = sent_at[:16]
             candidates = [
                 row for row in rows
-                if str(row["created_at"] or "")[:16] == minute
+                if str(row["sent_at"] or "")[:16] == minute
                 and _is_legacy_media_placeholder(str(row["content"] or ""))
                 and str(row["content"] or "") != str(item.get("content") or "")
             ]
@@ -2424,6 +2695,7 @@ def _reconcile_media_placeholders(items: list[dict], account: dict) -> int:
 def _sync_account(
     settings: dict, account: dict, quick: bool = False,
     api_only: bool = False, keep_session: bool | None = None,
+    skip_media: bool = False, scan_override: dict | None = None,
 ) -> dict:
     name = _account_name(account)
     if not account.get("cookie_path"):
@@ -2431,7 +2703,9 @@ def _sync_account(
     if keep_session is None:
         keep_session = bool(int(os.environ.get("FLOWOPS_DM_WARM_SESSION", "1") or 1))
     merged_contacts = dm_ops.merge_dom_contact_duplicates()
-    scan = _scan_douyin(
+    # scan_override：调用方已经拿到扫描结果（例如快轮询走无浏览器直连），
+    # 就不再起浏览器。
+    scan = scan_override if scan_override is not None else _scan_douyin(
         settings, account, quick=quick,
         api_only=api_only, keep_session=keep_session,
     )
@@ -2441,6 +2715,7 @@ def _sync_account(
     items = []
     skipped = 0
     skip_reasons: dict[str, int] = {}
+    timings = scan.get("timings") or {}
     collapsed_rows = []
     for row in scan.get("rows") or []:
         if collapsed_rows and not row.get("history"):
@@ -2455,6 +2730,24 @@ def _sync_account(
                 )
                 continue
         collapsed_rows.append(row)
+    # 快通道每轮都把窗口内的历史整段重走一遍（实测 165 条/轮，全是重复）。
+    # 游标之前的消息上一轮已经入库，这里直接裁掉，只留每个会话最新一条兜底，
+    # 保证预览/未读仍然正确。全量同步（非 quick）不裁，深历史照样补。
+    trimmed = 0
+    if quick and scan_override is not None:
+        trim_before = ""
+        try:
+            trim_before = str(
+                dm_cursor.load_cursor(
+                    "抖音", str(account.get("id") or "")[:64],
+                ).get("lastMessageAt") or ""
+            )
+        except Exception:
+            trim_before = ""
+        if trim_before:
+            for row in collapsed_rows:
+                trimmed += _trim_history_before(row, trim_before)
+        timings["trimmed"] = trimmed
     for row in collapsed_rows:
         if row.get("name_visible") and _clean_text(row.get("name"), 120):
             dm_ops.repair_contact_nickname(
@@ -2464,7 +2757,6 @@ def _sync_account(
             history_items = _history_items(
                 row, row.get("history") or [], account, history_hours,
             )
-            history_items.sort(key=lambda value: value.get("created_at") or "")
             items.extend(history_items)
             continue
         if row.get("history_synced"):
@@ -2474,29 +2766,33 @@ def _sync_account(
             history_items = _history_items(
                 row, row.get("history") or [], account, history_hours,
             )
-            history_items.sort(key=lambda value: value.get("created_at") or "")
             items.extend(history_items or [item])
         else:
             skipped += 1
             skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
 
+    timings["messages_without_time"] = _count_unknown_time_items(items)
     _reconcile_media_placeholders(items, account)
     _reconcile_preview_times(items, account)
     media_result = attach_message_media(
         items, account, skip_reasons,
         referer="https://creator.douyin.com/creator-micro/data/following/chat",
+        # 快轮询只关心「有没有新消息」：不下媒体，省掉每轮几十个下载请求。
+        allow_download=not skip_media,
     )
     # 首版固定只读：即使配置了发送连接器，也只生成待人工发送的回复。
     ingest = dm_ops.ingest_many(items, allow_auto_reply=True, force_draft=True)
     for item, result in zip(items, ingest.get("items", [])):
-        if result.get("duplicate") and result.get("message_id") and item.get("created_at"):
+        if result.get("duplicate") and result.get("message_id") and item.get("sent_at"):
             if item.get("_time_unreliable"):
-                # 无真实时间节点的消息，created_at 是"本次同步时刻"的回退值，
+                # 无真实时间节点的消息不能拿来覆盖库里的平台发送时间，
                 # 不能拿它覆盖库里已有的时间，否则每轮同步都会把旧消息刷成
                 # "刚刚收到"。
                 continue
-            dm_ops.repair_message_timestamp(result["message_id"], item["created_at"])
-    timings = scan.get("timings") or {}
+            dm_ops.repair_message_timestamp(
+                result["message_id"], item["sent_at"],
+                time_source=item.get("time_source") or "platform_repair",
+            )
     history_complete = not bool(timings.get("deep_scan")) or (
         timings.get("transport") == "im_api"
         and not int(timings.get("history_failures") or 0)
@@ -2556,6 +2852,61 @@ def _init_extra(conn):
         )
 
 
+_FLOW_LANES: dict = {"last_full_mono": time.monotonic()}
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        return max(30.0, float(os.environ.get(name, "") or default))
+    except ValueError:
+        return float(default)
+
+
+def _lane_dedupe_seconds() -> float:
+    """快轮询刚扫过多久之内，后台那一路就不再重复联网。"""
+    return _env_seconds("FLOWOPS_DM_LANE_DEDUPE", 60.0)
+
+
+def _full_refresh_seconds() -> float:
+    """非 quick（含媒体/深历史）多久必须跑一次。"""
+    return _env_seconds("FLOWOPS_DM_FULL_REFRESH", 1800.0)
+
+
+def _fast_poll_age(account: dict) -> float | None:
+    try:
+        import douyin_fast_poll as fast_poll
+
+        return fast_poll.last_scan_age(account.get("id"))
+    except Exception:
+        return None
+
+
+def _deferred_result(account: dict, age: float) -> dict:
+    """本轮不联网：快轮询刚刚把同样的活干完了。
+
+    返回一个"成功但什么都没做"的结果，``deferred`` 让 BaseDmSync 跳过
+    健康度与分级更新——真正的扫描记录由快轮询那边写。
+    """
+    return {
+        "ok": True,
+        "deferred": True,
+        "covered_by": "fast_poll",
+        "covered_age_ms": int(age * 1000),
+        "complete": True,
+        "incomplete_reason": "",
+        "account": _public_account(account),
+        "scanned": 0,
+        "imported": 0,
+        "duplicates": 0,
+        "skipped": 0,
+        "failed": 0,
+        "auto_replies_ready": 0,
+        "skip_reasons": {},
+        "items": [],
+        "timings": {"transport": "fast_poll", "total_ms": 0},
+    }
+
+
 class DouyinDmSync(BaseDmSync):
     def init_extra(self, conn):
         _init_extra(conn)
@@ -2569,7 +2920,60 @@ class DouyinDmSync(BaseDmSync):
             pass
 
     def scan_account(self, settings: dict, account: dict, quick: bool = False) -> dict:
-        return _sync_account(settings, account, quick=quick)
+        """单账号同步。两条腿分工明确：
+
+        * **precise（quick）**：无浏览器直连，只收文本。快轮询每 30 秒跑一次，
+          后台 BaseDmSync 的这一路在快轮询刚扫过的窗口内直接让路（不联网）。
+        * **full（非 quick）**：浏览器/深历史/媒体下载。快通道永远不下媒体，
+          所以这里必须按 ``FLOWOPS_DM_FULL_REFRESH``（默认 30 分钟）定期跑，
+          否则图片预览和深历史补采会饿死。
+
+        以前 ``quick`` 只传 ``quick`` 不传 ``scan_override``：只有独立快轮询线程
+        走直连，后台 auto 轮询仍然起浏览器，撞上 ``FLOWOPS_DM_SEND_TIMEOUT``
+        （默认 120s）后每轮必失败，失败又被写进账号退避（fail_streak 2→3→4…），
+        把 next_due 从 4 分钟推到 1 小时——全量同步最后被自己的失败惩罚锁死。
+        """
+        if not quick:
+            result = _sync_account(settings, account, quick=False)
+            if result.get("ok"):
+                _FLOW_LANES["last_full_mono"] = time.monotonic()
+            return result
+
+        # 定期全量刷新优先：媒体和深历史只有这条路会真正去取。
+        if time.monotonic() - _FLOW_LANES["last_full_mono"] >= _full_refresh_seconds():
+            self.log.info("满 {} 分钟，跑一次全量刷新（媒体/深历史）",
+                          int(_full_refresh_seconds() // 60))
+            result = _sync_account(settings, account, quick=False)
+            if result.get("ok"):
+                _FLOW_LANES["last_full_mono"] = time.monotonic()
+            return result
+
+        # 快轮询刚扫过同一批会话：这一轮不重复联网。
+        age = _fast_poll_age(account)
+        if age is not None and age <= _lane_dedupe_seconds():
+            return _deferred_result(account, age)
+
+        scan = None
+        try:
+            from douyin_im_read import build_scan_direct
+
+            limit = int(
+                settings.get("max_conversations")
+                or self.default_max_conversations
+            )
+            scan = build_scan_direct(account, limit=limit)
+        except Exception as exc:
+            self.log.info("抖音快同步直连不可用，回退浏览器路径: {}", exc)
+        # 快通道默认只收文本：它每 60 秒一轮，顺带下媒体就是把带宽和时间
+        # 白烧掉。想要图片在快通道里也刷新，设 FLOWOPS_DM_QUICK_MEDIA=1
+        # （媒体文件已经落过盘的不会重下）。
+        quick_media = str(
+            os.environ.get("FLOWOPS_DM_QUICK_MEDIA", "") or ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        return _sync_account(
+            settings, account, quick=True, api_only=True, keep_session=True,
+            skip_media=not quick_media, scan_override=scan,
+        )
 
 sync_manager = DouyinDmSync(
     blueprint=bp,

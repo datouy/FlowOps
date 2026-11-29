@@ -9,6 +9,7 @@ import io
 import json
 import re
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
@@ -66,10 +67,8 @@ PLATFORM_STYLES = {
     "微博": "简洁、真诚、信息明确",
     "百家号": "稳重、清楚、避免营销腔",
 }
-DOUYIN_HIDDEN_MEDIA_TYPES = {"video", "share"}
-DOUYIN_HIDDEN_CONTENT = {
-    "[视频]", "[分享视频]", "分享[视频]",
-    "视频无法查看，请浏览其他内容",
+AUTHORITATIVE_PLATFORM_TIME_SOURCES = {
+    "douyin_im", "douyin_im_history", "xiaohongshu_api", "channels_api",
 }
 MESSAGE_PROTOCOL_LABELS = {
     "BRAND_APPRAISE_CARD": "[品牌合作卡片]",
@@ -92,6 +91,19 @@ DEFAULT_SETTINGS = {
     "reply_comments": 0, "ai_fallback": 0, "ai_max_per_day": 50, "outbound_webhook": "",
     "inbound_secret": "", "stop_keywords": STOP_WORDS_DEFAULT,
 }
+
+
+def _message_sort_time_sql(alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"COALESCE(NULLIF({prefix}sort_at,''),NULLIF({prefix}sent_at,''),"
+        f"NULLIF({prefix}created_at,''),NULLIF({prefix}legacy_created_at,''))"
+    )
+
+
+def _message_sort_order_sql(alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return f"COALESCE({prefix}sort_order,0)"
 
 
 def get_conn():
@@ -179,32 +191,55 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _is_douyin_hidden_message(platform: str, content: str, media_type: str) -> bool:
-    """抖音私信只保留文字、图片和表情，视频与分享卡片不进入会话视图。"""
-    if str(platform or "").strip() != "抖音":
-        return False
-    if str(media_type or "").strip().lower() in DOUYIN_HIDDEN_MEDIA_TYPES:
-        return True
-    text = str(content or "").strip()
-    return text in DOUYIN_HIDDEN_CONTENT or any(text.startswith(prefix) for prefix in (
-        "分享视频无法查看", "该内容为视频", "该内容为分享内容",
-    ))
-
-
 def _visible_message_sql(message_alias: str, contact_alias: str = "") -> str:
-    """返回可直接放进 WHERE/SELECT 子查询的可见消息 SQL 条件。"""
-    message = message_alias
-    platform = f"{contact_alias}.platform" if contact_alias else f"{message}.platform"
-    exact = ",".join("'" + value.replace("'", "''") + "'" for value in DOUYIN_HIDDEN_CONTENT)
+    """Keep every received DM in conversation queries.
+
+    Douyin video/share cards used to be hidden here because only an
+    unrenderable placeholder was stored. Media cards and their cached covers
+    are now first-class conversation messages, so filtering them makes valid
+    customer messages disappear from the inbox.
+    """
+    message = f"{message_alias}." if message_alias else ""
+    provider_data = f"COALESCE({message}provider_data,'')"
     return f"""NOT (
-        {platform}='抖音' AND (
-            LOWER(COALESCE({message}.media_type,'')) IN ('video','share')
-            OR TRIM(COALESCE({message}.content,'')) IN ({exact})
-            OR TRIM(COALESCE({message}.content,'')) LIKE '分享视频无法查看%'
-            OR TRIM(COALESCE({message}.content,'')) LIKE '该内容为视频%'
-            OR TRIM(COALESCE({message}.content,'')) LIKE '该内容为分享内容%'
+        {message}direction='outbound' AND (
+            {provider_data} LIKE '%"legacy_duplicate": true%'
+            OR {provider_data} LIKE '%"legacy_duplicate":true%'
         )
     )"""
+
+
+def _friendly_delivery_reason(value) -> str:
+    """Hide raw platform JSON from the conversation UI."""
+    reason = _clean(value, 500)
+    marker = "抖音拒绝发送："
+    if not reason.startswith(marker):
+        return reason
+    raw = reason[len(marker):].strip()
+    if not raw.startswith("{"):
+        return reason
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return reason
+    if not isinstance(payload, dict):
+        return reason
+    try:
+        code = int(payload.get("status_code") or 0)
+    except (TypeError, ValueError):
+        code = 0
+    if code == 8610:
+        # 8610 是"会话级"限制，不是账号失效：多为对方未回关/未回复过你、
+        # 陌生私信额度用满、或账号权重不足。同一条重试没有意义，所以文案
+        # 直接给可执行的下一步，而不是让用户"稍后重试"。
+        return (
+            "抖音拒绝发送：平台暂不允许给该用户发私信（8610）。"
+            "常见原因：对方未回关或没回复过你、陌生私信额度已用满、账号权重不足。"
+            "需等对方先回复，重复重试同一条无效"
+        )
+    if code:
+        return f"抖音拒绝发送：平台拒绝发送（错误码 {code}）"
+    return reason
 
 
 def _table_columns(c, table: str) -> set:
@@ -274,6 +309,17 @@ def _initialize_schema(c):
         ("external_message_id", "TEXT DEFAULT ''"), ("direction", "TEXT DEFAULT 'inbound'"),
         ("delivery_status", "TEXT DEFAULT 'received'"), ("auto_reply_status", "TEXT DEFAULT ''"),
         ("matched_rule_id", "INTEGER"),
+        ("sent_at", "DATETIME"), ("ingested_at", "DATETIME"),
+        ("legacy_created_at", "DATETIME"),
+        ("time_source", "TEXT DEFAULT ''"),
+        ("sort_at", "DATETIME"), ("sort_order", "INTEGER DEFAULT 0"),
+        ("order_source", "TEXT DEFAULT ''"),
+        ("raw_conversation_id", "TEXT DEFAULT ''"),
+        ("conversation_type", "INTEGER DEFAULT 0"),
+        ("conversation_short_id", "TEXT DEFAULT ''"),
+        ("platform_sequence", "TEXT DEFAULT ''"),
+        ("client_message_id", "TEXT DEFAULT ''"),
+        ("provider_data", "TEXT DEFAULT ''"),
         ("media_type", "TEXT DEFAULT ''"), ("media_url", "TEXT DEFAULT ''"),
         ("media_thumb_url", "TEXT DEFAULT ''"), ("media_path", "TEXT DEFAULT ''"),
         ("media_thumb_path", "TEXT DEFAULT ''"),
@@ -288,6 +334,12 @@ def _initialize_schema(c):
         ("company_name", "TEXT DEFAULT ''"), ("budget", "TEXT DEFAULT ''"),
         ("is_group", "INTEGER DEFAULT 0"),
         ("account_deleted", "INTEGER DEFAULT 0"),
+        ("external_conversation_id", "TEXT DEFAULT ''"),
+        ("conversation_type", "INTEGER DEFAULT 0"),
+        ("conversation_short_id", "TEXT DEFAULT ''"),
+        ("peer_user_id", "TEXT DEFAULT ''"),
+        ("last_sort_at", "DATETIME"),
+        ("last_sort_order", "INTEGER DEFAULT 0"),
     ):
         _ensure_column(c, "dm_contacts", name, ddl)
     for name, ddl in (
@@ -441,6 +493,126 @@ def _migrate_message_times(c):
         WHERE EXISTS (SELECT 1 FROM messages x WHERE x.contact_id=dm_contacts.id)""")
 
 
+def _migrate_message_clock_fields(c):
+    """Separate platform send time from local ingestion time.
+
+    Older versions stored the platform timestamp in ``created_at`` because that
+    was the only clock column available.  Preserve that value as ``sent_at``
+    for existing rows, but mark the source as legacy.  New writes populate
+    ``ingested_at`` explicitly and leave ``created_at`` as the row insertion
+    time.  We intentionally leave legacy ``ingested_at`` empty: the old value
+    cannot tell us when the row was actually inserted.
+    """
+    for name, ddl in (
+        ("sent_at", "DATETIME"),
+        ("ingested_at", "DATETIME"),
+        ("legacy_created_at", "DATETIME"),
+        ("time_source", "TEXT DEFAULT ''"),
+    ):
+        _ensure_column(c, "messages", name, ddl)
+
+    c.execute("""UPDATE messages SET sent_at=created_at
+        WHERE sent_at IS NULL AND created_at IS NOT NULL""")
+    c.execute("""UPDATE messages SET time_source=CASE
+        WHEN external_message_id LIKE 'dy-im-%'
+          OR source_content LIKE '%IM接口%' THEN 'douyin_im_legacy'
+        WHEN external_message_id LIKE 'dy-sync-%'
+          OR source_content LIKE '抖音创作者中心%' THEN 'douyin_dom_legacy'
+        WHEN direction='outbound' AND COALESCE(external_message_id,'')=''
+          THEN 'local_reply_legacy'
+        ELSE 'legacy'
+        END
+        WHERE COALESCE(time_source,'')=''""")
+    c.execute("""UPDATE dm_contacts SET
+        first_seen_at=COALESCE((SELECT MIN(COALESCE(x.sent_at,x.created_at))
+            FROM messages x WHERE x.contact_id=dm_contacts.id), first_seen_at),
+        last_message_at=(SELECT MAX(COALESCE(x.sent_at,x.created_at))
+            FROM messages x WHERE x.contact_id=dm_contacts.id),
+        last_inbound_at=(SELECT MAX(COALESCE(x.sent_at,x.created_at))
+            FROM messages x WHERE x.contact_id=dm_contacts.id AND x.direction='inbound')
+        WHERE EXISTS (SELECT 1 FROM messages x WHERE x.contact_id=dm_contacts.id)""")
+    c.execute("""CREATE INDEX IF NOT EXISTS idx_messages_contact_sent
+        ON messages(contact_id, sent_at DESC, id DESC)""")
+    c.execute("""CREATE INDEX IF NOT EXISTS idx_messages_sent
+        ON messages(sent_at)""")
+    c.execute("""CREATE INDEX IF NOT EXISTS idx_messages_dir_sent
+        ON messages(direction, sent_at)""")
+
+
+def _separate_legacy_clock_fields(c):
+    """Keep the old ambiguous clock value out of the canonical clock fields."""
+    _ensure_column(c, "messages", "legacy_created_at", "DATETIME")
+    c.execute("""UPDATE messages SET legacy_created_at=created_at
+        WHERE ingested_at IS NULL AND legacy_created_at IS NULL
+          AND created_at IS NOT NULL""")
+    c.execute("""UPDATE messages SET created_at=NULL
+        WHERE ingested_at IS NULL AND legacy_created_at IS NOT NULL""")
+
+
+def _migrate_message_order_and_delivery(c):
+    """Add an order key independent from the optional display timestamp."""
+    for name, ddl in (
+        ("sort_at", "DATETIME"),
+        ("sort_order", "INTEGER DEFAULT 0"),
+        ("order_source", "TEXT DEFAULT ''"),
+        ("raw_conversation_id", "TEXT DEFAULT ''"),
+        ("conversation_type", "INTEGER DEFAULT 0"),
+        ("conversation_short_id", "TEXT DEFAULT ''"),
+        ("platform_sequence", "TEXT DEFAULT ''"),
+        ("client_message_id", "TEXT DEFAULT ''"),
+        ("provider_data", "TEXT DEFAULT ''"),
+    ):
+        _ensure_column(c, "messages", name, ddl)
+    for name, ddl in (
+        ("external_conversation_id", "TEXT DEFAULT ''"),
+        ("conversation_type", "INTEGER DEFAULT 0"),
+        ("conversation_short_id", "TEXT DEFAULT ''"),
+        ("peer_user_id", "TEXT DEFAULT ''"),
+        ("last_sort_at", "DATETIME"),
+        ("last_sort_order", "INTEGER DEFAULT 0"),
+    ):
+        _ensure_column(c, "dm_contacts", name, ddl)
+
+    c.execute("""UPDATE messages SET sort_order=id
+        WHERE sort_order IS NULL OR sort_order=0""")
+    c.execute("""UPDATE messages SET sort_at=sent_at
+        WHERE sort_at IS NULL AND sent_at IS NOT NULL""")
+    c.execute("""UPDATE messages SET sort_at=COALESCE(ingested_at,created_at,legacy_created_at)
+        WHERE sort_at IS NULL AND direction='outbound'""")
+    c.execute("""UPDATE messages SET order_source=CASE
+        WHEN sent_at IS NOT NULL THEN 'sent_at'
+        WHEN direction='outbound' THEN 'local_outbox'
+        ELSE 'legacy_order'
+        END
+        WHERE COALESCE(order_source,'')=''""")
+    c.execute("""UPDATE dm_contacts SET
+        last_sort_at=COALESCE(last_sort_at,last_message_at),
+        last_sort_order=COALESCE(NULLIF(last_sort_order,0),id)
+        WHERE last_sort_at IS NULL OR COALESCE(last_sort_order,0)=0""")
+    c.execute("""CREATE INDEX IF NOT EXISTS idx_messages_contact_sort
+        ON messages(contact_id, sort_at DESC, sort_order DESC, id DESC)""")
+    c.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_message_id
+        ON messages(client_message_id) WHERE COALESCE(client_message_id,'')<>''""")
+
+
+
+
+def _migrate_douyin_video_cover_paths(c):
+    """Move legacy video-cover images from the video slot into the cover slot."""
+    c.execute("""UPDATE messages
+        SET media_thumb_path=media_path,media_path=''
+        WHERE platform='抖音' AND LOWER(COALESCE(media_type,''))='video'
+          AND COALESCE(media_path,'')<>''
+          AND COALESCE(media_thumb_path,'')=''
+          AND (
+              LOWER(media_path) LIKE '%.jpg'
+              OR LOWER(media_path) LIKE '%.jpeg'
+              OR LOWER(media_path) LIKE '%.png'
+              OR LOWER(media_path) LIKE '%.webp'
+              OR LOWER(media_path) LIKE '%.gif'
+              OR LOWER(media_path) LIKE '%.bmp'
+              OR LOWER(media_path) LIKE '%.avif'
+          )""")
 
 
 def _migrate_reply_status_indexes(c):
@@ -466,6 +638,10 @@ def init_db():
             11: _cleanup_dom_contact_duplicates,
             12: _cleanup_invalid_avatar_media,
             13: _migrate_reply_status_indexes,
+            14: _migrate_message_clock_fields,
+            15: _separate_legacy_clock_fields,
+            16: _migrate_message_order_and_delivery,
+            17: _migrate_douyin_video_cover_paths,
         })
         # account_deleted 独立于迁移版本补齐，保证旧库升级后删除账号可用
         _ensure_column(c, "dm_contacts", "account_deleted", "INTEGER DEFAULT 0")
@@ -478,7 +654,8 @@ def message_range() -> list[dict]:
     with get_conn() as c:
         rows = c.execute("""
             SELECT platform, account, COUNT(*) AS messages,
-                   MIN(created_at) AS oldest, MAX(created_at) AS newest
+                   MIN(COALESCE(sent_at,created_at)) AS oldest,
+                   MAX(COALESCE(sent_at,created_at)) AS newest
             FROM messages GROUP BY platform, account
             ORDER BY messages DESC""").fetchall()
     return [dict(row) for row in rows]
@@ -568,7 +745,10 @@ def _backfill_contacts(c):
         content = item.get("content") or ""
         intent = item.get("intent") or detect_intent(content)
         segment = detect_segment(content)
-        ts = item.get("created_at") or _now()
+        sent_at = item.get("sent_at") or item.get("created_at")
+        sort_at = item.get("sort_at") or sent_at
+        sort_order = int(item.get("sort_order") or item["id"] or 0)
+        ingested_at = item.get("ingested_at") or item.get("created_at") or _now()
         external = item.get("external_user_id") or item.get("author") or f"legacy-{item['id']}"
         contact_id = _upsert_contact(
             c,
@@ -576,7 +756,9 @@ def _backfill_contacts(c):
                 "platform": item.get("platform", ""), "account": item.get("account", ""),
                 "external_user_id": external, "author": item.get("author", ""),
             },
-            content, intent, segment, ts, item.get("source_content", ""),
+            content, intent, segment, sent_at, ingested_at,
+            sort_at, sort_order,
+            item.get("source_content", ""),
         )
         c.execute("UPDATE messages SET contact_id=?, external_user_id=? WHERE id=?",
                   (contact_id, external, item["id"]))
@@ -668,7 +850,8 @@ def _contacts_share_message(c, left_id: int, right_id: int) -> bool:
         FROM messages a JOIN messages b
           ON a.direction=b.direction
          AND COALESCE(a.content, '')=COALESCE(b.content, '')
-         AND COALESCE(a.created_at, '')=COALESCE(b.created_at, '')
+         AND COALESCE(a.sent_at, a.created_at, '')
+             =COALESCE(b.sent_at, b.created_at, '')
          AND COALESCE(a.media_url, '')=COALESCE(b.media_url, '')
         WHERE a.contact_id=? AND b.contact_id=?
         LIMIT 1""", (left_id, right_id)).fetchone()
@@ -800,11 +983,13 @@ def _cleanup_dom_contact_duplicates(c):
             c.execute("DELETE FROM dm_contacts WHERE id=?", (other["id"],))
             _dedupe_contact_messages_in_conn(c, keeper["id"])
             c.execute("""UPDATE dm_contacts SET
-                first_seen_at=COALESCE((SELECT MIN(x.created_at) FROM messages x
+                first_seen_at=COALESCE((SELECT MIN(COALESCE(x.sent_at,x.created_at)) FROM messages x
                     WHERE x.contact_id=dm_contacts.id), first_seen_at),
-                last_message_at=COALESCE((SELECT MAX(x.created_at) FROM messages x
+                last_message_at=COALESCE((SELECT MAX(COALESCE(x.sent_at,x.created_at)) FROM messages x
                     WHERE x.contact_id=dm_contacts.id), last_message_at),
-                last_inbound_at=COALESCE((SELECT MAX(x.created_at) FROM messages x
+                last_sort_at=COALESCE((SELECT MAX(COALESCE(x.sort_at,x.sent_at,x.created_at)) FROM messages x
+                    WHERE x.contact_id=dm_contacts.id), last_sort_at),
+                last_inbound_at=COALESCE((SELECT MAX(COALESCE(x.sent_at,x.created_at)) FROM messages x
                     WHERE x.contact_id=dm_contacts.id AND x.direction='inbound'), last_inbound_at)
                 WHERE id=?""", (keeper["id"],))
             merged += 1
@@ -1063,8 +1248,12 @@ def _external_id(item: dict, content: str) -> str:
     return "anon-" + hashlib.sha1(raw).hexdigest()[:16]
 
 
-def _upsert_contact(c, item: dict, content: str, intent: str, segment: str, ts: str,
-                    source_content: str = "", direction: str = "inbound"):
+def _upsert_contact(
+    c, item: dict, content: str, intent: str, segment: str,
+    sent_at: str | None, ingested_at: str,
+    sort_at: str | None = None, sort_order: int = 0,
+    source_content: str = "", direction: str = "inbound",
+):
     platform = _clean(item.get("platform") or "抖音", 40)
     account = _clean(item.get("account"), 120)
     external = _external_id(item, content)
@@ -1074,6 +1263,11 @@ def _upsert_contact(c, item: dict, content: str, intent: str, segment: str, ts: 
         nickname = ""
     is_group = 1 if item.get("is_group") else 0
     fields = extract_lead_fields(content)
+    raw_conversation_id = _clean(item.get("raw_conversation_id"), 200)
+    conversation_type = int(item.get("conversation_type") or 0)
+    conversation_short_id = _clean(item.get("conversation_short_id"), 80)
+    peer_user_id = _clean(item.get("peer_user_id"), 160)
+    contact_sort_at = sort_at or sent_at or ingested_at
     row = c.execute(
         "SELECT * FROM dm_contacts WHERE platform=? AND account=? AND external_user_id=?",
         (platform, account, external),
@@ -1083,12 +1277,16 @@ def _upsert_contact(c, item: dict, content: str, intent: str, segment: str, ts: 
         cur = c.execute("""INSERT INTO dm_contacts
             (platform,account,external_user_id,nickname,is_group,segment,intent,stage,source_content,
              contact_info,traveler_count,origin,travel_date,company_name,budget,
-             first_seen_at,last_message_at,last_inbound_at,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             first_seen_at,last_message_at,last_inbound_at,created_at,updated_at,
+             external_conversation_id,conversation_type,conversation_short_id,peer_user_id,
+             last_sort_at,last_sort_order)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (platform, account, external, nickname or "匿名用户", is_group, segment, intent, stage,
              _clean(source_content, 500), fields["contact_info"], fields["traveler_count"],
              fields["origin"], fields["travel_date"], fields["company_name"], fields["budget"],
-             ts, ts, ts if direction == "inbound" else None, ts, ts))
+             ingested_at, sent_at, sent_at if direction == "inbound" else None,
+             ingested_at, ingested_at, raw_conversation_id, conversation_type,
+             conversation_short_id, peer_user_id, contact_sort_at, int(sort_order or 0)))
         _new_id = int(cur.lastrowid)
         # P1-5 事件：新线索落库即推 lead.created（签名推送，订阅者无则空转）
         try:
@@ -1106,9 +1304,16 @@ def _upsert_contact(c, item: dict, content: str, intent: str, segment: str, ts: 
     new_stage = row["stage"]
     if new_stage in ("new", "engaged") and new_intent == "high":
         new_stage = "qualified" if (fields["contact_info"] or row["contact_info"]) else "engaged"
+    next_sort_at = str(row["last_sort_at"] or "")
+    next_sort_order = int(row["last_sort_order"] or 0)
+    if str(contact_sort_at or "") >= next_sort_at:
+        next_sort_at = str(contact_sort_at or next_sort_at)
+        if int(sort_order or 0) >= next_sort_order:
+            next_sort_order = int(sort_order or next_sort_order)
     c.execute("""UPDATE dm_contacts SET nickname=?,is_group=?,segment=?,intent=?,stage=?,source_content=?,
         contact_info=?,traveler_count=?,origin=?,travel_date=?,company_name=?,budget=?,account_deleted=0,last_message_at=?,
-        last_inbound_at=?,updated_at=? WHERE id=?""",
+        last_inbound_at=?,updated_at=?,external_conversation_id=?,conversation_type=?,
+        conversation_short_id=?,peer_user_id=?,last_sort_at=?,last_sort_order=? WHERE id=?""",
         (nickname or row["nickname"], 1 if item.get("is_group") else row["is_group"],
          new_segment, new_intent, new_stage,
          _clean(source_content, 500) or row["source_content"],
@@ -1116,9 +1321,15 @@ def _upsert_contact(c, item: dict, content: str, intent: str, segment: str, ts: 
          fields["traveler_count"] or row["traveler_count"],
          fields["origin"] or row["origin"], fields["travel_date"] or row["travel_date"],
          fields["company_name"] or row["company_name"], fields["budget"] or row["budget"],
-         max(row["last_message_at"] or ts, ts),
-         max(row["last_inbound_at"] or ts, ts) if direction == "inbound" else row["last_inbound_at"],
-         _now(), row["id"]))
+         max(row["last_message_at"] or sent_at, sent_at) if sent_at else row["last_message_at"],
+         (max(row["last_inbound_at"] or sent_at, sent_at)
+          if direction == "inbound" and sent_at else row["last_inbound_at"]),
+         ingested_at,
+         raw_conversation_id or row["external_conversation_id"],
+         conversation_type or int(row["conversation_type"] or 0),
+         conversation_short_id or row["conversation_short_id"],
+         peer_user_id or row["peer_user_id"],
+         next_sort_at, next_sort_order, row["id"]))
     return row["id"]
 
 
@@ -1264,34 +1475,89 @@ def _log_reply(c, contact_id: int, inbound_id: int, outbound_id: int | None,
         (contact_id, inbound_id, outbound_id, rule_id, status, reason, text, ai_used, _now()))
 
 
+def _mark_outbound_sent(
+    c, out_id: int, *, sent_at: str | None = None,
+    platform_message_id: str = "", client_message_id: str = "",
+    acknowledgement: dict | None = None,
+) -> str:
+    """Record the actual successful send clock separately from generation time."""
+    sent_at = _clean(sent_at, 40) or _now()
+    row = c.execute(
+        "SELECT contact_id FROM messages WHERE id=?", (out_id,),
+    ).fetchone()
+    platform_message_id = _clean(platform_message_id, 160)
+    client_message_id = _clean(client_message_id, 160)
+    ack_json = json.dumps(acknowledgement or {}, ensure_ascii=False)[:4000]
+    c.execute("""UPDATE messages SET sent_at=?,sort_at=?,time_source='platform_ack',
+        external_message_id=CASE WHEN ?<>'' THEN ? ELSE external_message_id END,
+        platform_sequence=CASE WHEN ?<>'' THEN ? ELSE platform_sequence END,
+        client_message_id=CASE WHEN ?<>'' THEN ? ELSE client_message_id END,
+        provider_data=? WHERE id=?""", (
+        sent_at, sent_at, platform_message_id, platform_message_id,
+        platform_message_id, platform_message_id,
+        client_message_id, client_message_id, ack_json, out_id,
+    ))
+    if row and row["contact_id"]:
+        c.execute("""UPDATE dm_contacts SET last_message_at=?,last_sort_at=?,updated_at=?
+            WHERE id=?""", (sent_at, sent_at, sent_at, row["contact_id"]))
+    return sent_at
+
+
 def _insert_outbound(c, contact: dict, text: str, status: str, rule_id: int | None,
-                     auto: bool = True) -> int:
+                     auto: bool = True, client_message_id: str = "") -> int:
+    now = _now()
+    client_message_id = _clean(client_message_id, 160) or uuid.uuid4().hex
+    sort_order = int(c.execute(
+        "SELECT COALESCE(MAX(sort_order),0)+1 FROM messages WHERE contact_id=?",
+        (contact["id"],),
+    ).fetchone()[0] or 1)
     cur = c.execute("""INSERT INTO messages
-        (platform,account,msg_type,author,content,source_content,intent,status,created_at,
+        (platform,account,msg_type,author,content,source_content,intent,status,
+         created_at,sent_at,ingested_at,time_source,sort_at,sort_order,order_source,
+         raw_conversation_id,conversation_type,conversation_short_id,
+         client_message_id,
          contact_id,external_user_id,direction,delivery_status,auto_reply_status,matched_rule_id)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (contact["platform"], contact["account"], "dm", "我", text, "", contact["intent"],
-         "auto", _now(), contact["id"], contact["external_user_id"], "outbound",
+         "auto", now, None, now, "local_reply_pending",
+         now, sort_order, "local_outbox",
+         _clean(contact.get("external_conversation_id"), 200),
+         int(contact.get("conversation_type") or 0),
+         _clean(contact.get("conversation_short_id"), 80),
+         client_message_id,
+         contact["id"], contact["external_user_id"], "outbound",
          "pending", "auto" if auto else "manual", rule_id))
     out_id = cur.lastrowid
-    c.execute("UPDATE dm_contacts SET last_message_at=?,updated_at=? WHERE id=?",
-              (_now(), _now(), contact["id"]))
+    c.execute("UPDATE dm_contacts SET updated_at=? WHERE id=?", (now, contact["id"]))
     return out_id
 
 
 def _insert_outbound_media(c, contact: dict, media_type: str, media_path: str,
-                           content: str) -> int:
+                           content: str, client_message_id: str = "") -> int:
+    now = _now()
+    client_message_id = _clean(client_message_id, 160) or uuid.uuid4().hex
+    sort_order = int(c.execute(
+        "SELECT COALESCE(MAX(sort_order),0)+1 FROM messages WHERE contact_id=?",
+        (contact["id"],),
+    ).fetchone()[0] or 1)
     cur = c.execute("""INSERT INTO messages
         (platform,account,msg_type,author,content,source_content,media_type,media_path,
-         intent,status,created_at,contact_id,external_user_id,direction,
+         intent,status,created_at,sent_at,ingested_at,time_source,sort_at,sort_order,
+         order_source,raw_conversation_id,conversation_type,conversation_short_id,
+         client_message_id,
+         contact_id,external_user_id,direction,
          delivery_status,auto_reply_status)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (contact["platform"], contact["account"], "dm", "我", content, "",
-         media_type, media_path, contact["intent"], "replied", _now(), contact["id"],
+         media_type, media_path, contact["intent"], "replied",
+         now, None, now, "local_reply_pending", now, sort_order,
+         "local_outbox", _clean(contact.get("external_conversation_id"), 200),
+         int(contact.get("conversation_type") or 0),
+         _clean(contact.get("conversation_short_id"), 80),
+         client_message_id, contact["id"],
          contact["external_user_id"], "outbound", "pending", "manual"))
     out_id = cur.lastrowid
-    c.execute("UPDATE dm_contacts SET last_message_at=?,updated_at=? WHERE id=?",
-              (_now(), _now(), contact["id"]))
+    c.execute("UPDATE dm_contacts SET updated_at=? WHERE id=?", (now, contact["id"]))
     return out_id
 
 
@@ -1456,16 +1722,34 @@ def _prepare_auto_reply(c, contact: dict, inbound: dict, settings: dict,
             "outbound_message_id": out_id, "send": state == "send"}
 
 
+def _deliver_lease_timeout() -> float:
+    """私信发送等待账号租约的上限（秒）。
+
+    以前写死 600s：一旦别的任务（同步/保活/发布）占着同一账号，用户点发送后
+    要干等 10 分钟才收到「正被其他任务占用」——这是「发一条消息很久」的主因。
+    私信本身是秒级动作，拿不到锁就该快速失败，让用户立刻看到「稍后重试」。
+    """
+    import os
+
+    try:
+        return max(5.0, float(os.environ.get("FLOWOPS_DM_LEASE_TIMEOUT", "45") or 45))
+    except ValueError:
+        return 45.0
+
+
 def _deliver_outbound(out_id: int, payload: dict, settings: dict) -> dict:
     # P0-3：私信发送同样走同账号全局串行 + 人类节律，与发布腿统一入口。
     # key 统一为 account:<账号标识>，与 publish_jobs/comment_ops 同一命名空间，
     # 否则三条腿各玩各的，串行等于没做。
     try:
-        from utils.account_serial import account_key, account_serial as _serial
+        from utils.account_serial import account_key, account_lease
         _acct = str(payload.get("account") or payload.get("cookie") or "unknown")
-        _serial_ctx = _serial(
+        # Use the re-entrant wrapper: platform_reply takes the same account
+        # lease internally.  Using account_serial here would deadlock on the
+        # second acquisition in the same worker thread.
+        _serial_ctx = account_lease(
             account_key(payload.get("platform"), _acct, payload.get("account_id"), payload.get("cookie")),
-            timeout=600,
+            timeout=_deliver_lease_timeout(),
         )
     except Exception:
         _serial_ctx = None
@@ -1475,11 +1759,67 @@ def _deliver_outbound(out_id: int, payload: dict, settings: dict) -> dict:
         return _deliver_outbound_inner(out_id, payload, settings)
 
 
+def _delivery_block_error(platform: str, account, external_user_id: str) -> str:
+    """8610 记账：返回给操作员看的文案（不是 8610 就返回空串）。"""
+    try:
+        import dm_delivery_guard
+
+        state = dm_delivery_guard.record_failure(
+            platform, str(account or ""), external_user_id, "平台限制（8610）",
+        )
+    except Exception:
+        return ""
+    if not state:
+        return ""
+    return dm_delivery_guard.message_for(int(state.get("remainingSeconds") or 0))
+
+
+def _delivery_block_clear(platform: str, account, external_user_id: str) -> None:
+    try:
+        import dm_delivery_guard
+
+        dm_delivery_guard.clear(platform, str(account or ""), external_user_id)
+    except Exception:
+        pass
+
+
 def _deliver_outbound_inner(out_id: int, payload: dict, settings: dict) -> dict:
+    with get_conn() as c:
+        current = c.execute(
+            "SELECT delivery_status FROM messages WHERE id=?", (out_id,),
+        ).fetchone()
+        if current and current["delivery_status"] == "sent":
+            return {
+                "delivery_status": "sent", "delivery_error": "",
+                "already_sent": True,
+            }
     platform = _clean(payload.get("platform"), 40)
     nickname = _clean(payload.get("nickname"), 80)
     external_user_id = _clean(payload.get("external_user_id"), 300)
     text = _clean(payload.get("text"), 2000)
+    # ---- 8610 闸门 ----------------------------------------------------
+    # 平台对这个会话私信权限说不的时候，再点多少次都是一样的结果。
+    # 冷静期内直接不出网：消息留在"待人工发送"，操作员改走评论/电话。
+    try:
+        import dm_delivery_guard
+
+        _blocked = dm_delivery_guard.blocked(
+            platform, str(payload.get("account") or ""), external_user_id,
+        )
+    except Exception:
+        _blocked = None
+    if _blocked:
+        message = dm_delivery_guard.message_for(
+            int(_blocked.get("remainingSeconds") or 0)
+        )
+        with get_conn() as c:
+            c.execute("UPDATE messages SET delivery_status='ready' WHERE id=?", (out_id,))
+            c.execute("""UPDATE dm_reply_logs SET status='ready',reason=?
+                WHERE outbound_message_id=?""", (message, out_id))
+        return {
+            "delivery_status": "ready", "delivery_error": message,
+            "blocked": True, "blocked_until": _blocked.get("blocked_until"),
+        }
     direct_platforms = {
         "抖音": ("send_douyin", "douyin-web", "抖音网页私信已发送"),
         "小红书": ("send_xiaohongshu", "xiaohongshu-web", "小红书网页私信已发送"),
@@ -1520,14 +1860,30 @@ def _deliver_outbound_inner(out_id: int, payload: dict, settings: dict) -> dict:
             except Exception as exc:
                 status, transport = "failed", ""
                 error = f"{platform}媒体直发失败：{str(exc)[:300]}"
+                if "8610" in error:
+                    friendly = _delivery_block_error(
+                        platform, payload.get("account"), external_user_id,
+                    )
+                    if friendly:
+                        error = friendly
         success_reason = f"{platform}媒体已发送"
         with get_conn() as c:
             c.execute("UPDATE messages SET delivery_status=? WHERE id=?", (status, out_id))
+            if status == "sent":
+                _mark_outbound_sent(
+                    c, out_id,
+                    sent_at=(result or {}).get("sent_at"),
+                    platform_message_id=(result or {}).get("platform_message_id") or "",
+                    client_message_id=payload.get("client_message_id") or "",
+                    acknowledgement=result,
+                )
             c.execute("""INSERT INTO dm_reply_logs
                 (contact_id,inbound_message_id,outbound_message_id,status,reason,
                  reply_text,created_at) VALUES (?,?,?,?,?,?,?)""",
                 (payload.get("conversation_id"), None, out_id, status,
                  error or success_reason, payload.get("content") or "", _now()))
+        if status == "sent":
+            _delivery_block_clear(platform, payload.get("account"), external_user_id)
         return {"delivery_status": status, "delivery_error": error,
                 "transport": transport if status == "sent" else ""}
     if platform in direct_platforms and text:
@@ -1537,7 +1893,15 @@ def _deliver_outbound_inner(out_id: int, payload: dict, settings: dict) -> dict:
             if platform == "抖音":
                 if not nickname:
                     raise ValueError("客户昵称为空，无法定位抖音会话")
-                result = platform_reply.send_douyin(payload.get("account"), nickname, text)
+                result = platform_reply.send_douyin(
+                    payload.get("account"), nickname, text,
+                    client_message_id=payload.get("client_message_id") or "",
+                    raw_conversation_id=payload.get("raw_conversation_id") or "",
+                    conversation_type=int(payload.get("conversation_type") or 0),
+                    conversation_short_id=payload.get("conversation_short_id") or "",
+                    peer_user_id=payload.get("peer_user_id") or "",
+                    external_user_id=payload.get("external_user_id") or "",
+                )
             else:
                 if not external_user_id:
                     raise ValueError("缺少平台会话 ID，无法发送回复")
@@ -1549,11 +1913,27 @@ def _deliver_outbound_inner(out_id: int, payload: dict, settings: dict) -> dict:
         except Exception as exc:
             status, error = "failed", f"{platform}直发失败：{str(exc)[:300]}"
             transport = ""
+            if "8610" in error:
+                friendly = _delivery_block_error(
+                    platform, payload.get("account"), external_user_id,
+                )
+                if friendly:
+                    error = friendly
         with get_conn() as c:
             c.execute("UPDATE messages SET delivery_status=? WHERE id=?", (status, out_id))
+            if status == "sent":
+                _mark_outbound_sent(
+                    c, out_id,
+                    sent_at=(result or {}).get("sent_at"),
+                    platform_message_id=(result or {}).get("platform_message_id") or "",
+                    client_message_id=payload.get("client_message_id") or "",
+                    acknowledgement=result,
+                )
             c.execute("""UPDATE dm_reply_logs SET status=?,reason=?
                 WHERE outbound_message_id=?""",
                 (status, error or success_reason, out_id))
+        if status == "sent":
+            _delivery_block_clear(platform, payload.get("account"), external_user_id)
         return {"delivery_status": status, "delivery_error": error,
                 "transport": transport if status == "sent" else ""}
 
@@ -1577,6 +1957,8 @@ def _deliver_outbound_inner(out_id: int, payload: dict, settings: dict) -> dict:
         status, error = "failed", str(exc)[:300]
     with get_conn() as c:
         c.execute("UPDATE messages SET delivery_status=? WHERE id=?", (status, out_id))
+        if status == "sent":
+            _mark_outbound_sent(c, out_id)
         c.execute("UPDATE dm_reply_logs SET status=?,reason=? WHERE outbound_message_id=?",
                   (status, error or "发送连接器已接收", out_id))
     return {"delivery_status": status, "delivery_error": error}
@@ -1600,61 +1982,68 @@ def _duplicate_replayed_douyin_history(c, item: dict, platform: str, account: st
     media_url = _clean(item.get("media_url"), 1200)
     if platform != "抖音" or not external_user_id or not content:
         return None
-    created_at = _clean(item.get("created_at"), 40) or _now()
+    sent_at = _clean(item.get("sent_at") or item.get("created_at"), 40)
+    if not sent_at:
+        return None
     row = c.execute("""SELECT * FROM messages
         WHERE platform=? AND account=? AND external_user_id=? AND direction=?
           AND content=? AND COALESCE(media_type,'')=? AND COALESCE(media_url,'')=?
-          AND created_at>=datetime('now','-30 days')
+          AND COALESCE(sent_at,created_at)>=datetime('now','-30 days')
           AND (((source_content LIKE '抖音创作者中心聊天记录%'
                  OR source_content LIKE '抖音创作者中心私信同步%')
-                AND created_at>=datetime(?,'-15 minutes')
-                AND created_at<=datetime(?,'+15 minutes'))
+                AND COALESCE(sent_at,created_at)>=datetime(?,'-15 minutes')
+                AND COALESCE(sent_at,created_at)<=datetime(?,'+15 minutes'))
             OR (direction='outbound' AND COALESCE(external_message_id,'')=''
-                AND created_at>=datetime(?,'-30 minutes')
-                AND created_at<=datetime(?,'+30 minutes')))
+                AND COALESCE(sent_at,created_at)>=datetime(?,'-30 minutes')
+                AND COALESCE(sent_at,created_at)<=datetime(?,'+30 minutes')))
         ORDER BY id DESC LIMIT 1""", (
         platform, account, external_user_id, direction, content, media_type, media_url,
-        created_at, created_at, created_at, created_at,
+        sent_at, sent_at, sent_at, sent_at,
     )).fetchone()
     return dict(row) if row else None
 
 
 def repair_message_timestamp(
-    message_id: int, created_at: str, external_message_id: str | None = None,
-    source_content: str | None = None,
+    message_id: int, sent_at: str, external_message_id: str | None = None,
+    source_content: str | None = None, time_source: str | None = None,
 ) -> bool:
-    """用平台返回的消息身份和时间修正已入库记录，并同步会话时间摘要。"""
-    stamp = _clean(created_at, 40)
+    """用平台发送时间修正消息时间，并同步会话时间摘要。"""
+    stamp = _clean(sent_at, 40)
     try:
         datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
     except (TypeError, ValueError):
         return False
     with get_conn() as c:
-        row = c.execute("""SELECT id,contact_id,created_at,external_message_id,source_content
+        row = c.execute("""SELECT id,contact_id,sent_at,external_message_id,source_content
             FROM messages WHERE id=?""", (message_id,)).fetchone()
         if not row:
             return False
         next_external_id = _clean(external_message_id, 160) if external_message_id else row["external_message_id"]
         next_source = _clean(source_content, 500) if source_content else row["source_content"]
         unchanged = (
-            str(row["created_at"] or "") == stamp
+            str(row["sent_at"] or "") == stamp
             and str(row["external_message_id"] or "") == str(next_external_id or "")
             and str(row["source_content"] or "") == str(next_source or "")
         )
         if unchanged:
             return False
-        c.execute("""UPDATE messages SET created_at=?,external_message_id=?,source_content=?
-            WHERE id=?""", (stamp, next_external_id, next_source, message_id))
+        next_time_source = _clean(time_source, 40) or "platform_repair"
+        c.execute("""UPDATE messages SET sent_at=?,sort_at=?,external_message_id=?,source_content=?,
+            time_source=? WHERE id=?""", (
+            stamp, stamp, next_external_id, next_source, next_time_source, message_id,
+        ))
         contact_id = row["contact_id"]
         if contact_id:
-            aggregate = c.execute("""SELECT MIN(created_at) AS first_at,
-                MAX(created_at) AS last_at,
-                MAX(CASE WHEN direction='inbound' THEN created_at END) AS last_inbound_at
+            aggregate = c.execute("""SELECT MIN(COALESCE(sent_at,created_at)) AS first_at,
+                MAX(COALESCE(sent_at,created_at)) AS last_at,
+                MAX(COALESCE(sort_at,sent_at,created_at)) AS last_sort_at,
+                MAX(CASE WHEN direction='inbound'
+                         THEN COALESCE(sent_at,created_at) END) AS last_inbound_at
                 FROM messages WHERE contact_id=?""", (contact_id,)).fetchone()
-            c.execute("""UPDATE dm_contacts SET first_seen_at=?,last_message_at=?,last_inbound_at=?
+            c.execute("""UPDATE dm_contacts SET first_seen_at=?,last_message_at=?,last_sort_at=?,last_inbound_at=?
                 WHERE id=?""", (
                 aggregate["first_at"], aggregate["last_at"],
-                aggregate["last_inbound_at"], contact_id,
+                aggregate["last_sort_at"], aggregate["last_inbound_at"], contact_id,
             ))
     return True
 
@@ -1684,6 +2073,28 @@ def repair_contact_nickname(
     return updated
 
 
+def update_contact_conversation_identity(
+    platform: str, account: str, external_user_id: str,
+    *, raw_conversation_id: str, conversation_type: int = 0,
+    conversation_short_id: str = "", peer_user_id: str = "",
+) -> int:
+    """Persist Douyin's send addressing fields even when no message is new."""
+    external = _clean(external_user_id, 120)
+    raw = _clean(raw_conversation_id, 200)
+    if not external or not raw:
+        return 0
+    with get_conn() as c:
+        cur = c.execute("""UPDATE dm_contacts SET
+            external_conversation_id=?,conversation_type=?,conversation_short_id=?,
+            peer_user_id=?,updated_at=?
+            WHERE platform=? AND account=? AND external_user_id=?""", (
+            raw, int(conversation_type or 0), _clean(conversation_short_id, 80),
+            _clean(peer_user_id, 160), _now(),
+            _clean(platform, 40), _clean(account, 120), external,
+        ))
+    return int(cur.rowcount or 0)
+
+
 def _ingest_one(c, item: dict, allow_auto_reply: bool) -> dict:
     """在**已给定连接**上完成一条消息的入库，返回结果字典。
 
@@ -1710,9 +2121,47 @@ def _ingest_one(c, item: dict, allow_auto_reply: bool) -> dict:
         msg_type = "dm"
     direction = "outbound" if item.get("direction") == "outbound" else "inbound"
     is_inbound = direction == "inbound"
-    ts = _clean(item.get("created_at"), 40) or _now()
+    # ``created_at`` is reserved for database ingestion.  Accept it only as a
+    # backwards-compatible alias for the platform event time; never copy it
+    # into the row creation clock.
+    sent_at = _clean(item.get("sent_at") or item.get("created_at"), 40) or None
+    ingested_at = _clean(item.get("ingested_at"), 40) or _now()
+    sort_at = _clean(item.get("sort_at"), 40) or sent_at or (
+        ingested_at if direction == "outbound" else None
+    )
+    try:
+        sort_order = int(item.get("sort_order") or 0)
+    except (TypeError, ValueError):
+        sort_order = 0
+    order_source = _clean(item.get("order_source"), 40) or (
+        "platform_time" if sent_at else ("platform_order" if sort_order else "local_outbox")
+    )
+    raw_conversation_id = _clean(item.get("raw_conversation_id"), 200)
+    try:
+        conversation_type = int(item.get("conversation_type") or 0)
+    except (TypeError, ValueError):
+        conversation_type = 0
+    conversation_short_id = _clean(item.get("conversation_short_id"), 80)
+    platform_sequence = _clean(
+        item.get("platform_sequence") or item.get("server_message_id"), 160,
+    )
+    client_message_id = _clean(item.get("client_message_id"), 160)
+    time_source = _clean(item.get("time_source"), 40) or (
+        "webhook" if item.get("external_message_id") else "ingested"
+    )
 
-    duplicate = _duplicate(c, platform, account, external_message_id)
+    if client_message_id:
+        existing = c.execute(
+            "SELECT * FROM messages WHERE client_message_id=? ORDER BY id LIMIT 1",
+            (client_message_id,),
+        ).fetchone()
+        if existing:
+            duplicate = dict(existing)
+        else:
+            duplicate = _duplicate(c, platform, account, external_message_id)
+    else:
+        duplicate = _duplicate(c, platform, account, external_message_id)
+
     if not duplicate and item.get("_douyin_history_message"):
         duplicate = _duplicate_replayed_douyin_history(c, item, platform, account)
         if duplicate and external_message_id:
@@ -1732,19 +2181,64 @@ def _ingest_one(c, item: dict, allow_auto_reply: bool) -> dict:
             if item.get(name) and not duplicate.get(name):
                 limit = 1200 if name.endswith("url") else 500
                 updates[name] = _clean(item.get(name), limit)
+        if sent_at and (
+            not duplicate.get("sent_at")
+            or time_source in AUTHORITATIVE_PLATFORM_TIME_SOURCES
+        ):
+            updates["sent_at"] = sent_at
+            updates["time_source"] = time_source
+        if sort_at:
+            updates["sort_at"] = sort_at
+        if sort_order:
+            updates["sort_order"] = sort_order
+        if order_source:
+            updates["order_source"] = order_source
+        if platform_sequence:
+            updates["platform_sequence"] = platform_sequence
+        if raw_conversation_id:
+            updates["raw_conversation_id"] = raw_conversation_id
+        if conversation_short_id:
+            updates["conversation_short_id"] = conversation_short_id
+        if conversation_type:
+            updates["conversation_type"] = conversation_type
         if updates:
             columns = ",".join(f"{name}=?" for name in updates)
             c.execute(
                 f"UPDATE messages SET {columns} WHERE id=?",
                 (*updates.values(), duplicate["id"]),
             )
+        contact_id = duplicate.get("contact_id")
+        if contact_id:
+            contact = c.execute(
+                "SELECT last_sort_at,last_sort_order FROM dm_contacts WHERE id=?",
+                (contact_id,),
+            ).fetchone()
+            next_sort_at = str((contact or {})["last_sort_at"] or "")
+            next_sort_order = int((contact or {})["last_sort_order"] or 0)
+            if sort_at and str(sort_at) >= next_sort_at:
+                next_sort_at = sort_at
+                next_sort_order = max(next_sort_order, sort_order)
+            c.execute("""UPDATE dm_contacts SET
+                external_conversation_id=CASE WHEN ?<>'' THEN ? ELSE external_conversation_id END,
+                conversation_type=CASE WHEN ?>0 THEN ? ELSE conversation_type END,
+                conversation_short_id=CASE WHEN ?<>'' THEN ? ELSE conversation_short_id END,
+                peer_user_id=CASE WHEN ?<>'' THEN ? ELSE peer_user_id END,
+                last_sort_at=?,last_sort_order=? WHERE id=?""", (
+                raw_conversation_id, raw_conversation_id,
+                conversation_type, conversation_type,
+                conversation_short_id, conversation_short_id,
+                _clean(item.get("peer_user_id"), 160),
+                _clean(item.get("peer_user_id"), 160),
+                next_sort_at or None, next_sort_order, contact_id,
+            ))
         return {"added": 0, "duplicate": True, "message_id": duplicate["id"],
                 "contact_id": duplicate.get("contact_id"), "auto_reply": None,
                 "media_backfilled": bool(updates)}
     intent = _priority_intent(item.get("intent"), detect_intent(content)) if is_inbound else "low"
     segment = detect_segment(content, _clean(item.get("segment"), 20)) if is_inbound else "unknown"
     contact_id = _upsert_contact(
-        c, dict(item, platform=platform, account=account), content, intent, segment, ts,
+        c, dict(item, platform=platform, account=account), content, intent, segment,
+        sent_at, ingested_at, sort_at, sort_order,
         _clean(item.get("source_content"), 500), direction=direction,
     )
     status = _clean(item.get("status"), 20) or ("new" if is_inbound else "replied")
@@ -1753,15 +2247,20 @@ def _ingest_one(c, item: dict, allow_auto_reply: bool) -> dict:
     cur = c.execute("""INSERT INTO messages
         (platform,account,msg_type,author,content,source_content,
          media_type,media_url,media_thumb_url,media_path,media_thumb_path,
-         intent,status,created_at,contact_id,external_user_id,external_message_id,
+         intent,status,created_at,sent_at,ingested_at,time_source,
+         sort_at,sort_order,order_source,raw_conversation_id,conversation_type,
+         conversation_short_id,platform_sequence,client_message_id,
+         contact_id,external_user_id,external_message_id,
          direction,delivery_status,auto_reply_status)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (platform, account, msg_type, _clean(item.get("author") or item.get("nickname"), 80),
          content, _clean(item.get("source_content"), 500),
          _clean(item.get("media_type"), 20), _clean(item.get("media_url"), 1200),
          _clean(item.get("media_thumb_url"), 1200), _clean(item.get("media_path"), 500),
          _clean(item.get("media_thumb_path"), 500),
-         intent, status, ts, contact_id,
+         intent, status, ingested_at, sent_at, ingested_at, time_source,
+         sort_at, sort_order, order_source, raw_conversation_id, conversation_type,
+         conversation_short_id, platform_sequence, client_message_id, contact_id,
          _external_id(dict(item, platform=platform, account=account), content),
          external_message_id, direction, delivery_status, auto_reply_status))
     inbound_id = cur.lastrowid
@@ -1957,6 +2456,17 @@ def ingest_many(items: list[dict], allow_auto_reply: bool = True,
                 results.append({"added": 0, "error": str(exc)[:300]})
                 continue
             conn.commit()
+            # 新的入站消息 = 平台关系状态变了（对方回复/回关），立刻解除该会话
+            # 的 8610 冷静期，给它一次新的尝试机会；再失败会重新记账。
+            if result.get("added") and item.get("direction") != "outbound":
+                try:
+                    import dm_delivery_guard
+
+                    dm_delivery_guard.clear_for_contact(
+                        int(result.get("contact_id") or 0)
+                    )
+                except Exception:
+                    pass
             # 注意：``_ingest_one`` 对"空内容"和"重复消息"会提前返回，
             # 这两种结果里没有 _ctx，不能无条件下标访问。
             ctx = result.get("_ctx")
@@ -2005,7 +2515,7 @@ def ingest_many(items: list[dict], allow_auto_reply: bool = True,
 def _dedupe_contact_messages_in_conn(c, contact_id: int) -> list[int]:
     """Collapse a list preview and the same message imported from full history."""
     removed_ids = []
-    rows = c.execute("""SELECT id,direction,content,created_at,status,media_type,
+    rows = c.execute("""SELECT id,direction,content,sent_at,created_at,status,media_type,
         media_url,media_thumb_url,media_path,media_thumb_path
         FROM messages WHERE contact_id=? ORDER BY id""", (contact_id,)).fetchall()
     media_placeholders = {
@@ -2027,7 +2537,8 @@ def _dedupe_contact_messages_in_conn(c, contact_id: int) -> list[int]:
         identity = item.get("media_url") or item.get("media_thumb_url")
         if identity and is_placeholder(item):
             key = (
-                item["direction"], str(identity), str(item.get("created_at") or "")[:16],
+                item["direction"], str(identity),
+                str(item.get("sent_at") or item.get("created_at") or "")[:16],
             )
             media_groups.setdefault(key, []).append(item)
     removed = set()
@@ -2062,7 +2573,7 @@ def _dedupe_contact_messages_in_conn(c, contact_id: int) -> list[int]:
         else:
             key = (
                 item["direction"], item["content"],
-                str(item.get("created_at") or "")[:16],
+                str(item.get("sent_at") or item.get("created_at") or "")[:16],
             )
         current = kept.get(key)
         if current is None:
@@ -2153,6 +2664,17 @@ def _friendly_message_content(content, media_type: str = "") -> str:
 
 
 def _friendly_message_item(item: dict) -> dict:
+    item["sent_at"] = item.get("sent_at") or None
+    item["ingested_at"] = item.get("ingested_at") or None
+    if "msg_type" in item:
+        # Legacy rows reused created_at for the platform clock. Keep that value
+        # available for diagnostics, but make the public created_at field mean
+        # row insertion time for every message response.
+        item["legacy_created_at"] = (
+            item.get("legacy_created_at")
+            or (item.get("created_at") if item["ingested_at"] is None else None)
+        )
+        item["created_at"] = item["ingested_at"]
     if "last_content" in item:
         item["last_content"] = _friendly_message_content(item["last_content"])
     if "content" in item:
@@ -2265,26 +2787,33 @@ def priority_leads(limit: int = 8) -> list[dict]:
     limit = max(1, min(int(limit or 8), 20))
     scope_sql, scope_args = account_scope_sql("c.platform", "c.account")
     visible_sql = _visible_message_sql("x", "c")
-    sql = """SELECT c.*, m.content AS last_content, m.direction AS last_direction,
-        m.created_at AS last_message_time,
+    sort_time = _message_sort_time_sql("x")
+    sort_order = _message_sort_order_sql("x")
+    sql = f"""SELECT c.*, m.content AS last_content, m.direction AS last_direction,
+        m.sent_at AS last_message_time, m.sort_at AS last_sort_at,
+        m.sort_order AS last_sort_order, m.ingested_at AS last_ingested_at,
         CASE WHEN m.direction='inbound' AND m.status IN ('new','read') THEN 1 ELSE 0 END AS needs_reply,
         (SELECT COUNT(*) FROM messages x WHERE x.contact_id=c.id AND x.direction='inbound'
-            AND x.status='new' AND """ + visible_sql + """) AS unread_count,
-        (SELECT COUNT(*) FROM messages x WHERE x.contact_id=c.id AND """ + visible_sql + """) AS message_count,
+            AND x.status='new' AND {visible_sql}) AS unread_count,
+        (SELECT COUNT(*) FROM messages x WHERE x.contact_id=c.id AND {visible_sql}) AS message_count,
         (SELECT COUNT(*) FROM messages x WHERE x.contact_id=c.id AND x.direction='outbound'
-            AND x.delivery_status='ready' AND """ + visible_sql + """) AS pending_delivery
+            AND x.delivery_status='ready' AND {visible_sql}) AS pending_delivery
         FROM dm_contacts c JOIN messages m ON m.id=(SELECT x.id FROM messages x
-            WHERE x.contact_id=c.id AND """ + visible_sql + """
-            ORDER BY x.created_at DESC, x.id DESC LIMIT 1)
+            WHERE x.contact_id=c.id AND {visible_sql}
+            ORDER BY {sort_time} DESC, {sort_order} DESC, x.id DESC LIMIT 1)
         WHERE c.stage NOT IN ('converted','lost') AND COALESCE(c.account_deleted,0)=0"""
-    sql += scope_sql + " ORDER BY COALESCE(c.last_inbound_at,c.last_message_at) DESC, c.id DESC LIMIT 200"
+    sql += scope_sql + " ORDER BY COALESCE(m.sort_at,c.last_sort_at,c.last_inbound_at,c.last_message_at) DESC, "
+    sql += "COALESCE(m.sort_order,c.last_sort_order,0) DESC, c.id DESC LIMIT 200"
     with get_conn() as c:
         rows = [
             _decorate_contact(_friendly_message_item(dict(r)))
             for r in c.execute(sql, scope_args).fetchall()
         ]
     ranked = [_score_priority_lead(row) for row in rows]
-    ranked.sort(key=lambda row: (row["lead_score"], row.get("last_message_time") or ""), reverse=True)
+    ranked.sort(key=lambda row: (
+        row["lead_score"], row.get("last_sort_at") or row.get("last_message_time") or "",
+        int(row.get("last_sort_order") or 0),
+    ), reverse=True)
     return ranked[:limit]
 
 
@@ -2298,15 +2827,21 @@ def list_conversations():
     q = _clean(request.args.get("q"), 120)
     scope_sql, args = account_scope_sql("c.platform", "c.account")
     visible_sql = _visible_message_sql("x", "c")
-    sql = """SELECT c.*, m.id AS last_message_id, m.content AS last_content, m.direction AS last_direction,
-        m.created_at AS last_message_time, m.delivery_status AS last_delivery_status,
+    sort_time = _message_sort_time_sql("x")
+    sort_order = _message_sort_order_sql("x")
+    outer_sort_time = _message_sort_time_sql("m")
+    outer_sort_order = _message_sort_order_sql("m")
+    sql = f"""SELECT c.*, m.id AS last_message_id, m.content AS last_content, m.direction AS last_direction,
+        m.sent_at AS last_message_time, m.sort_at AS last_sort_at,
+        m.sort_order AS last_sort_order, m.ingested_at AS last_ingested_at,
+        m.delivery_status AS last_delivery_status,
         CASE WHEN m.direction='inbound' AND m.status IN ('new','read') THEN 1 ELSE 0 END AS needs_reply,
         (SELECT COUNT(*) FROM messages x WHERE x.contact_id=c.id AND x.direction='inbound'
-            AND x.status='new' AND """ + visible_sql + """) AS visible_unread_count
+            AND x.status='new' AND {visible_sql}) AS visible_unread_count
         FROM dm_contacts c JOIN messages m ON m.id=(SELECT x.id FROM messages x
-            WHERE x.contact_id=c.id AND """ + visible_sql + """
-            ORDER BY x.created_at DESC, x.id DESC LIMIT 1)
-        WHERE COALESCE(c.account_deleted,0)=0""" + scope_sql
+            WHERE x.contact_id=c.id AND {visible_sql}
+            ORDER BY {sort_time} DESC, {sort_order} DESC, x.id DESC LIMIT 1)
+        WHERE COALESCE(c.account_deleted,0)=0{scope_sql}"""
     for field, value in (
         ("c.platform", platform), ("c.account", account),
         ("c.segment", segment), ("c.stage", stage),
@@ -2328,7 +2863,7 @@ def list_conversations():
                 AND """ + visible_sql + """))"""
         args += [like, like, like, like, like, like, like, like]
     count_sql = "SELECT COUNT(*) FROM (" + sql + ") q"
-    sql += " ORDER BY m.created_at DESC, m.id DESC LIMIT ? OFFSET ?"
+    sql += " ORDER BY " + outer_sort_time + " DESC, " + outer_sort_order + " DESC, m.id DESC LIMIT ? OFFSET ?"
     with get_conn() as c:
         total = int(c.execute(count_sql, args).fetchone()[0] or 0)
         rows = []
@@ -2337,6 +2872,13 @@ def list_conversations():
             # dm_contacts 上的历史计数包含视频占位，列表必须按可见消息重算。
             item["unread_count"] = int(item.pop("visible_unread_count", 0) or 0)
             rows.append(_decorate_contact(item))
+    # 给列表打上"该客户暂不可投递"的标记：操作员一眼看到，不用点进去吃 8610。
+    try:
+        import dm_delivery_guard
+
+        dm_delivery_guard.decorate_rows(rows)
+    except Exception:
+        pass
     return jsonify({
         "code": 200,
         "data": rows,
@@ -2355,6 +2897,10 @@ def conversation_detail(cid: int):
     except (TypeError, ValueError):
         before = 0
     before_at = _clean(request.args.get("before_at"), 40)
+    try:
+        before_order = int(request.args.get("before_order") or 0)
+    except (TypeError, ValueError):
+        before_order = 0
     with get_conn() as c:
         row = c.execute("SELECT * FROM dm_contacts WHERE id=?", (cid,)).fetchone()
         if not row:
@@ -2365,34 +2911,71 @@ def conversation_detail(cid: int):
         if row["account_deleted"] or not is_active_account_contact(dict(row)):
             return jsonify({"code": 404, "msg": "conversation not found"}), 404
         contact = _decorate_contact(dict(row))
+        # 会话级投递状态：8610 冷静期内前端应显示"该客户暂不可投递"横幅，
+        # 而不是让操作员一按发送就吃一个失败。
+        try:
+            import dm_delivery_guard
+
+            block = dm_delivery_guard.blocked(
+                str(row["platform"] or ""), str(row["account"] or ""),
+                str(row["external_user_id"] or ""),
+            )
+            if block:
+                contact["delivery_blocked"] = True
+                contact["delivery_blocked_until"] = block.get("blocked_until")
+                contact["delivery_blocked_reason"] = (
+                    str(block.get("reason") or "") or "平台限制（8610）"
+                )
+                contact["delivery_blocked_remaining"] = int(
+                    block.get("remainingSeconds") or 0
+                )
+        except Exception:
+            pass
         visible_sql = _visible_message_sql("m")
-        if before_at:
-            # 历史回补会把旧消息以新 id 入库，向前翻页必须按业务时间游标，
-            # 不能只按自增 id，否则会跳过刚补进来的聊天记录。
-            page_sql = """contact_id=? AND (
-                created_at < ? OR (created_at=? AND id<?)
-            ) AND """ + visible_sql
-            page_args = (cid, before_at, before_at, before)
+        sort_time = _message_sort_time_sql("m")
+        sort_order = _message_sort_order_sql("m")
+        outer_sort_time = _message_sort_time_sql()
+        outer_sort_order = _message_sort_order_sql()
+        if before_at or request.args.get("before_order") is not None:
+            # History backfills can insert rows with new ids.  Page by the
+            # independent order key, then use id only as the final tie-breaker.
+            page_sql = f"""contact_id=? AND (
+                COALESCE({sort_time},'') < ?
+                OR (COALESCE({sort_time},'')=? AND {sort_order}<?)
+                OR (COALESCE({sort_time},'')=? AND {sort_order}=? AND id<?)
+            ) AND {visible_sql}"""
+            page_args = (
+                cid, before_at, before_at, before_order,
+                before_at, before_order, before,
+            )
         elif before:
             page_sql = "contact_id=? AND id<? AND " + visible_sql
             page_args = (cid, before)
         else:
             page_sql = "contact_id=? AND id>? AND " + visible_sql
             page_args = (cid, after)
-        messages = [_friendly_message_item(dict(r)) for r in c.execute("""SELECT * FROM (
-            SELECT * FROM messages m WHERE """ + page_sql + """
-            ORDER BY created_at DESC, id DESC LIMIT 200
-        ) ORDER BY created_at ASC, id ASC""", page_args).fetchall()]
+        message_sql = f"""SELECT * FROM (
+            SELECT * FROM messages m WHERE {page_sql}
+            ORDER BY {sort_time} DESC, {sort_order} DESC, id DESC LIMIT 200
+        ) ORDER BY {outer_sort_time} ASC, {outer_sort_order} ASC, id ASC"""
+        messages = [
+            _friendly_message_item(dict(r))
+            for r in c.execute(message_sql, page_args).fetchall()
+        ]
         has_more_before = False
         if messages and not after:
             first = messages[0]
-            first_at = str(first.get("created_at") or "")
+            first_at = str(first.get("sort_at") or first.get("sent_at") or first.get("created_at") or "")
+            first_order = int(first.get("sort_order") or 0)
             first_id = int(first.get("id") or 0)
-            has_more_before = c.execute("""SELECT 1 FROM messages m
+            has_more_before = c.execute(f"""SELECT 1 FROM messages m
                 WHERE m.contact_id=? AND (
-                    m.created_at<? OR (m.created_at=? AND m.id<?)
-                ) AND """ + visible_sql + " LIMIT 1""", (
-                cid, first_at, first_at, first_id,
+                    COALESCE({sort_time},'')<?
+                    OR (COALESCE({sort_time},'')=? AND {sort_order}<?)
+                    OR (COALESCE({sort_time},'')=? AND {sort_order}=? AND m.id<?)
+                ) AND {visible_sql} LIMIT 1""", (
+                cid, first_at, first_at, first_order,
+                first_at, first_order, first_id,
             )).fetchone() is not None
         contact["needs_reply"] = bool(
             messages and messages[-1].get("direction") == "inbound"
@@ -2406,7 +2989,7 @@ def conversation_detail(cid: int):
         }
         for message in messages:
             if message.get("direction") == "outbound":
-                reason = reasons.get(int(message["id"]), "")
+                reason = _friendly_delivery_reason(reasons.get(int(message["id"]), ""))
                 if message.get("delivery_status") == "failed" and not reason:
                     reason = "失败原因未记录（旧版本未保存）"
                 message["delivery_error"] = (
@@ -2611,10 +3194,13 @@ def _raise_contact_denied(denied) -> None:
         raise PermissionError("无权访问该会话")
 
 
-def _manual_reply_payload(cid: int, text: str, *, guard: bool = True) -> dict:
+def _prepare_manual_reply(
+    cid: int, text: str, client_message_id: str = "", *, guard: bool = True,
+) -> int:
     text = _clean(text, 2000)
     if not text:
         raise ValueError("回复内容不能为空")
+    client_message_id = _clean(client_message_id, 160) or uuid.uuid4().hex
     with get_conn() as c:
         row = c.execute("SELECT * FROM dm_contacts WHERE id=?", (cid,)).fetchone()
         if not row:
@@ -2622,26 +3208,170 @@ def _manual_reply_payload(cid: int, text: str, *, guard: bool = True) -> dict:
         contact = dict(row)
         if guard:
             _raise_contact_denied(_guard_contact(contact))
-        settings = _get_settings(c)
-        out_id = _insert_outbound(c, contact, text, "replied", None, auto=False)
+        existing = c.execute(
+            "SELECT id,contact_id,content FROM messages WHERE client_message_id=?",
+            (client_message_id,),
+        ).fetchone()
+        if existing:
+            if int(existing["contact_id"] or 0) != int(cid):
+                raise ValueError("幂等发送标识已用于其他会话")
+            if str(existing["content"] or "") != text:
+                raise ValueError("同一幂等发送标识不能用于不同内容")
+            return int(existing["id"])
+        try:
+            out_id = _insert_outbound(
+                c, contact, text, "replied", None, auto=False,
+                client_message_id=client_message_id,
+            )
+        except sqlite3.IntegrityError:
+            existing = c.execute(
+                "SELECT id FROM messages WHERE client_message_id=?",
+                (client_message_id,),
+            ).fetchone()
+            if not existing:
+                raise
+            return int(existing["id"])
         _log_reply(c, cid, None, out_id, None, "pending", "等待发送", text)
         c.execute("""UPDATE messages SET status='replied',handled_at=? WHERE contact_id=?
             AND direction='inbound' AND status='new'""", (_now(), cid))
         if contact.get("stage") in ("new", "engaged", "qualified"):
             c.execute("UPDATE dm_contacts SET stage='contacted',updated_at=? WHERE id=?", (_now(), cid))
+    return int(out_id)
+
+
+def _deliver_prepared_outbound(out_id: int) -> dict:
+    with get_conn() as c:
+        message = c.execute(
+            "SELECT * FROM messages WHERE id=? AND direction='outbound'", (out_id,),
+        ).fetchone()
+        if not message:
+            raise LookupError("待发送消息不存在")
+        message = dict(message)
+        if message.get("delivery_status") == "sent":
+            return {
+                "outbound_message_id": out_id,
+                "client_message_id": message.get("client_message_id") or "",
+                "delivery_status": "sent",
+                "delivery_error": "",
+                "already_sent": True,
+            }
+        contact_row = c.execute(
+            "SELECT * FROM dm_contacts WHERE id=?", (message.get("contact_id"),),
+        ).fetchone()
+        if not contact_row:
+            raise LookupError("conversation not found")
+        contact = dict(contact_row)
+        settings = _get_settings(c)
     delivery = _deliver_outbound(out_id, {
         "event": "dm.reply", "source": "flowops-manual", "platform": contact["platform"],
         "account": contact["account"], "external_user_id": contact["external_user_id"],
-        "nickname": contact["nickname"], "conversation_id": cid,
-        "message_id": out_id, "text": text,
+        "nickname": contact["nickname"], "conversation_id": contact["id"],
+        "message_id": out_id, "text": message["content"],
+        "client_message_id": message.get("client_message_id") or "",
+        "raw_conversation_id": contact.get("external_conversation_id") or "",
+        "conversation_type": int(contact.get("conversation_type") or 0),
+        "conversation_short_id": contact.get("conversation_short_id") or "",
+        "peer_user_id": contact.get("peer_user_id") or "",
     }, settings)
-    return {"outbound_message_id": out_id, **delivery}
+    return {
+        "outbound_message_id": out_id,
+        "client_message_id": message.get("client_message_id") or "",
+        **delivery,
+    }
+
+
+def mark_outbound_failed(out_id: int, reason: str) -> bool:
+    """把仍在 pending 的出站消息标成 failed。
+
+    私信发送走异步任务；任务失败/被回收时如果不回写 messages，
+    前端就会永远显示「发送中」（deliveryText('pending') === '发送中'）。
+    """
+    out_id = int(out_id or 0)
+    if out_id <= 0:
+        return False
+    reason = _clean(reason, 300) or "发送失败"
+    with get_conn() as c:
+        row = c.execute(
+            "SELECT delivery_status FROM messages WHERE id=? AND direction='outbound'",
+            (out_id,),
+        ).fetchone()
+        if not row or str(row["delivery_status"] or "") in ("sent", "failed"):
+            return False
+        c.execute("UPDATE messages SET delivery_status='failed' WHERE id=?", (out_id,))
+        c.execute(
+            "UPDATE dm_reply_logs SET status='failed',reason=? WHERE outbound_message_id=?",
+            (reason, out_id),
+        )
+    return True
+
+
+def _active_outbound_ids() -> set[int]:
+    """还在排队/执行中的私信任务对应的 outbound 消息 id。"""
+    try:
+        import task_jobs
+
+        conn = task_jobs.get_conn()
+    except Exception:
+        return set()
+    ids: set[int] = set()
+    try:
+        rows = conn.execute(
+            "SELECT params_json FROM async_task_jobs WHERE kind IN ('dm.reply','dm.media') "
+            "AND status IN ('pending','running')"
+        ).fetchall()
+        for row in rows:
+            try:
+                params = json.loads(row["params_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            value = int(params.get("outboundMessageId") or 0)
+            if value > 0:
+                ids.add(value)
+    except Exception:
+        return set()
+    return ids
+
+
+def reconcile_stuck_outbound(max_age_seconds: int = 180) -> int:
+    """兜底：把既没有任务在跑、又长时间停在 pending 的出站消息标失败。
+
+    典型成因是「消息已落库、任务没提交成功」（进程重启、队列库锁、
+    提交异常），这类消息没有任何东西会再去更新它。
+    """
+    active = _active_outbound_ids()
+    cutoff = f"-{max(30, int(max_age_seconds))} seconds"
+    with get_conn() as c:
+        # messages.created_at 由 _now() 写入，是**本地时间**；SQLite 的
+        # datetime('now') 是 UTC。这里必须用 localtime，否则差 8 小时永远不命中。
+        rows = c.execute(
+            "SELECT id FROM messages WHERE direction='outbound' AND delivery_status='pending' "
+            "AND created_at < datetime('now','localtime', ?)",
+            (cutoff,),
+        ).fetchall()
+        stuck = [int(r["id"]) for r in rows if int(r["id"]) not in active]
+    fixed = 0
+    for out_id in stuck:
+        if mark_outbound_failed(out_id, "发送任务未完成（无对应任务），已自动标记失败，可重发"):
+            fixed += 1
+    return fixed
+
+
+def _manual_reply_payload(
+    cid: int, text: str, *, guard: bool = True, client_message_id: str = "",
+) -> dict:
+    out_id = _prepare_manual_reply(
+        cid, text, client_message_id=client_message_id, guard=guard,
+    )
+    return _deliver_prepared_outbound(out_id)
 
 
 def manual_reply(cid: int):
     data = request.get_json(silent=True) or {}
     try:
-        result = _manual_reply_payload(cid, str(data.get("text") or ""), guard=True)
+        result = _manual_reply_payload(
+            cid, str(data.get("text") or ""), guard=True,
+            client_message_id=str(data.get("clientMessageId") or ""),
+        )
     except ValueError as exc:
         return jsonify({"code": 400, "msg": str(exc)}), 400
     except LookupError:
@@ -2651,16 +3381,20 @@ def manual_reply(cid: int):
     return jsonify({"code": 200, "data": result, "msg": "ok"})
 
 
-@bp.route("/dm/conversations/<int:cid>/reply-media", methods=["POST"])
-def manual_reply_media(cid: int):
-    data = request.get_json(silent=True) or {}
-    filename = Path(str(data.get("file") or "")).name
-    if not filename or filename != str(data.get("file") or ""):
-        return jsonify({"code": 400, "msg": "媒体文件名不合法"}), 400
+def _manual_reply_media_payload(cid: int, filename: str, *, guard: bool = True) -> dict:
+    """媒体回复核心流程：校验 → 拷贝 → 入库 → 投递。
+
+    成功返回结果字典；失败用异常表达，同步路由据此映射成 HTTP 状态码，
+    异步任务则把异常信息写进任务 error。与文本回复 ``_manual_reply_payload``
+    保持同一套异常契约（ValueError/LookupError/PermissionError/OSError）。
+    """
+    filename = str(filename or "").strip()
+    if not filename or filename != Path(filename).name:
+        raise ValueError("媒体文件名不合法")
     source = (Path(BASE_DIR) / "videoFile" / filename).resolve()
     video_root = (Path(BASE_DIR) / "videoFile").resolve()
     if not source.is_file() or not source.is_relative_to(video_root):
-        return jsonify({"code": 404, "msg": "媒体文件不存在，请重新上传"}), 404
+        raise LookupError("媒体文件不存在，请重新上传")
     suffix = source.suffix.lower()
     if suffix in IMAGE_REPLY_SUFFIXES:
         media_type, content = "image", "[图片]"
@@ -2671,21 +3405,17 @@ def manual_reply_media(cid: int):
     with get_conn() as c:
         row = c.execute("SELECT * FROM dm_contacts WHERE id=?", (cid,)).fetchone()
         if not row:
-            return jsonify({"code": 404, "msg": "conversation not found"}), 404
+            raise LookupError("conversation not found")
         contact = dict(row)
-        denied = _guard_contact(contact)
-        if denied is not None:
-            return denied
+        if guard:
+            _raise_contact_denied(_guard_contact(contact))
     platform = contact.get("platform")
     if platform == "抖音":
-        return jsonify({
-            "code": 400,
-            "msg": "抖音创作者网页版暂不支持私信图片或附件发送，请改用文字发送",
-        }), 400
+        raise ValueError("抖音创作者网页版暂不支持私信图片或附件发送，请改用文字发送")
     if platform not in ("视频号", "小红书"):
-        return jsonify({"code": 400, "msg": f"{platform or '当前平台'}暂不支持私信媒体发送"}), 400
+        raise ValueError(f"{platform or '当前平台'}暂不支持私信媒体发送")
     if platform == "小红书" and media_type not in ("image", "video"):
-        return jsonify({"code": 400, "msg": "小红书私信仅支持图片或视频"}), 400
+        raise ValueError("小红书私信仅支持图片或视频")
     if platform == "小红书":
         platform_limit = (
             MAX_XHS_VIDEO_REPLY_BYTES if media_type == "video" else MAX_XHS_IMAGE_REPLY_BYTES
@@ -2695,14 +3425,14 @@ def manual_reply_media(cid: int):
         platform_limit = MAX_CHANNELS_MEDIA_REPLY_BYTES
         limit_label = "25MB"
     if source.stat().st_size > min(platform_limit, MAX_MEDIA_REPLY_BYTES):
-        return jsonify({"code": 400, "msg": f"{platform}私信附件不能超过 {limit_label}"}), 400
+        raise ValueError(f"{platform}私信附件不能超过 {limit_label}")
     outbound_dir = Path(BASE_DIR) / "dm_media" / "outbound"
     outbound_dir.mkdir(parents=True, exist_ok=True)
     target = outbound_dir / f"{cid}-{uuid.uuid4().hex}{suffix}"
     try:
         shutil.copy2(source, target)
     except OSError as exc:
-        return jsonify({"code": 500, "msg": f"媒体缓存失败：{str(exc)[:200]}"}), 500
+        raise OSError(f"媒体缓存失败：{str(exc)[:200]}") from exc
     with get_conn() as c:
         settings = _get_settings(c)
         media_path = target.relative_to(Path(BASE_DIR) / "dm_media").as_posix()
@@ -2718,11 +3448,47 @@ def manual_reply_media(cid: int):
         "nickname": contact["nickname"], "conversation_id": cid,
         "message_id": out_id, "content": content, "media_file": str(source),
     }, settings)
-    return jsonify({
-        "code": 200,
-        "data": {"outbound_message_id": out_id, "media_path": media_path, **delivery},
-        "msg": "ok",
-    })
+    return {"outbound_message_id": out_id, "media_path": media_path, **delivery}
+
+
+@bp.route("/dm/conversations/<int:cid>/reply-media", methods=["POST"])
+def manual_reply_media(cid: int):
+    data = request.get_json(silent=True) or {}
+    try:
+        result = _manual_reply_media_payload(cid, str(data.get("file") or ""), guard=True)
+    except ValueError as exc:
+        return jsonify({"code": 400, "msg": str(exc)}), 400
+    except LookupError as exc:
+        return jsonify({"code": 404, "msg": str(exc)}), 404
+    except PermissionError as exc:
+        return jsonify({"code": 403, "msg": str(exc)}), 403
+    except OSError as exc:
+        return jsonify({"code": 500, "msg": str(exc)}), 500
+    return jsonify({"code": 200, "data": result, "msg": "ok"})
+
+
+@bp.route("/dm/conversations/<int:cid>/reply-media-async", methods=["POST"])
+def dm_reply_media_async(cid: int):
+    body = request.get_json(silent=True) or {}
+    filename = Path(str(body.get("file") or "")).name
+    if not filename or filename != str(body.get("file") or ""):
+        return jsonify({"code": 400, "msg": "媒体文件名不合法"}), 400
+    with get_conn() as c:
+        row = c.execute("SELECT * FROM dm_contacts WHERE id=?", (cid,)).fetchone()
+    if not row:
+        return jsonify({"code": 404, "msg": "conversation not found"}), 404
+    denied = _guard_contact(dict(row))
+    if denied is not None:
+        return denied
+    try:
+        task = task_jobs.submit("dm.media", {"contactId": int(cid), "file": filename})
+    except Exception as exc:
+        return jsonify({
+            "code": 503,
+            "msg": "媒体发送任务提交失败，请稍后重试",
+            "detail": str(exc)[:200],
+        }), 503
+    return jsonify({"code": 202, "msg": "私信媒体发送已开始", "data": task}), 202
 
 
 def _ai_draft_payload(cid: int, *, guard: bool = True) -> dict:
@@ -2786,7 +3552,7 @@ def analytics():
                         OR c.travel_date!='' OR c.company_name!='' OR c.budget!='')))""" + contact_scope,
                 contact_args),
             "today_inbound": one("""SELECT COUNT(*) FROM messages m WHERE m.direction='inbound'
-                AND m.created_at>=? AND m.created_at<=? AND """
+                AND m.sent_at>=? AND m.sent_at<=? AND """
                 + _visible_message_sql("m") + message_scope,
                 (today_start, today_end, *message_args)),
             "today_auto": one("""SELECT COUNT(*) FROM dm_reply_logs l
@@ -2834,7 +3600,7 @@ def export_contacts():
     if segment:
         sql += " AND segment=?"
         args.append(segment)
-    sql += " ORDER BY last_message_at DESC"
+    sql += " ORDER BY COALESCE(last_sort_at,last_message_at) DESC"
     with get_conn() as c:
         rows = [dict(r) for r in c.execute(sql, args).fetchall()]
     output = io.StringIO()
@@ -2925,9 +3691,123 @@ def dm_conversation_read(cid):
     return mark_conversation_read(cid)
 
 
+@bp.route("/dm/conversations/<int:cid>/delivery-alternatives", methods=["GET"])
+def dm_delivery_alternatives(cid):
+    """8610 之后能干什么：把"发不出去"翻译成可执行的替代动作。
+
+    平台限制是会话级的，接口投递被拒不代表这个客户联系不上——只是这条路
+    走不通。这里按可用信息给出替代方案，前端据此渲染"改用其它方式"面板。
+    """
+    with get_conn() as c:
+        row = c.execute(
+            """SELECT id, platform, account, external_user_id, nickname,
+                      contact_info, last_inbound_at, message_count,
+                      pending_delivery, company_name, tags
+                 FROM dm_contacts WHERE id=?""",
+            (cid,),
+        ).fetchone()
+        if not row:
+            return jsonify({"code": 404, "msg": "conversation not found"}), 404
+        stats = c.execute(
+            # 只统计"真的尝试发送"：history 是从平台历史里导进来的我方消息，
+            # 算进去会把"发了 16 次"这种假数字摆给操作员看。
+            """SELECT SUM(CASE WHEN COALESCE(auto_reply_status,'')<>'history'
+                               THEN 1 ELSE 0 END) AS attempts,
+                      SUM(CASE WHEN delivery_status='failed'
+                                AND COALESCE(auto_reply_status,'')<>'history'
+                               THEN 1 ELSE 0 END) AS failed
+                 FROM messages WHERE contact_id=? AND direction='outbound'""",
+            (cid,),
+        ).fetchone()
+    item = dict(row)
+    platform = str(item.get("platform") or "")
+    account = str(item.get("account") or "")
+    external_user_id = str(item.get("external_user_id") or "")
+    block = None
+    try:
+        import dm_delivery_guard
+
+        block = dm_delivery_guard.blocked(platform, account, external_user_id)
+    except Exception:
+        block = None
+
+    contact_info = _clean(item.get("contact_info"), 200)
+    last_inbound = str(item.get("last_inbound_at") or "")
+    failed = int((stats["failed"] if stats else 0) or 0)
+    attempts = int((stats["attempts"] if stats else 0) or 0)
+
+    options = [{
+        "key": "copy",
+        "label": "复制话术，到抖音 App 里手动发送",
+        "detail": "平台限制的是接口投递；人工在 App 内发送通常仍然可用。",
+    }, {
+        "key": "wait_inbound",
+        "label": "等对方先发一条，再回复",
+        "detail": (
+            f"对方最后一条消息：{last_inbound}"
+            if last_inbound else
+            "对方还没发过消息——陌生首触是 8610 最高发的场景。"
+        ),
+    }, {
+        "key": "comment",
+        "label": "去对方最新作品下留言",
+        "detail": "评论区不受私信权限限制；注意别在评论里留联系方式。",
+    }]
+    if contact_info:
+        options.append({
+            "key": "phone",
+            "label": "改用电话 / 微信联系",
+            "detail": contact_info,
+        })
+
+    return jsonify({
+        "code": 200,
+        "data": {
+            "blocked": bool(block),
+            "blockedUntil": (block or {}).get("blocked_until") or "",
+            "remainingSeconds": int((block or {}).get("remainingSeconds") or 0),
+            "reason": (block or {}).get("reason") or "",
+            "attempts": attempts,
+            "failed": failed,
+            "contactInfo": contact_info,
+            "nickname": item.get("nickname") or "",
+            "options": options,
+        },
+        "msg": None,
+    }), 200
+
+
 @bp.route("/dm/conversations/<int:cid>/reply", methods=["POST"])
 def dm_reply(cid):
     return manual_reply(cid)
+
+
+@bp.route("/dm/conversations/<int:cid>/delivery-unblock", methods=["POST"])
+def dm_delivery_unblock(cid):
+    """人工解除 8610 冷静期。
+
+    平台限制是会话级的，冷静期只是防秒连击的自我保护。操作员确认"对方已经
+    回关/已回复"之后，必须能立刻重试，不能被 24 小时锁死。
+    """
+    with get_conn() as c:
+        row = c.execute(
+            "SELECT platform, account, external_user_id, nickname FROM dm_contacts WHERE id=?",
+            (cid,),
+        ).fetchone()
+    if not row:
+        return jsonify({"code": 404, "msg": "conversation not found"}), 404
+    try:
+        import dm_delivery_guard
+
+        dm_delivery_guard.clear(
+            str(row["platform"] or ""), str(row["account"] or ""),
+            str(row["external_user_id"] or ""),
+        )
+    except Exception as exc:
+        return jsonify({"code": 500, "msg": str(exc), "data": None}), 500
+    return jsonify({
+        "code": 200, "msg": "已解除投递冷静期，可以重试发送", "data": None,
+    }), 200
 
 
 @bp.route("/dm/conversations/<int:cid>/reply-async", methods=["POST"])
@@ -2936,14 +3816,31 @@ def dm_reply_async(cid):
     text = _clean(body.get("text"), 2000)
     if not text:
         return jsonify({"code": 400, "msg": "回复内容不能为空"}), 400
-    with get_conn() as c:
-        row = c.execute("SELECT * FROM dm_contacts WHERE id=?", (cid,)).fetchone()
-    if not row:
+    try:
+        out_id = _prepare_manual_reply(
+            cid, text,
+            client_message_id=str(body.get("clientMessageId") or ""),
+            guard=True,
+        )
+    except ValueError as exc:
+        return jsonify({"code": 400, "msg": str(exc)}), 400
+    except LookupError:
         return jsonify({"code": 404, "msg": "conversation not found"}), 404
-    denied = _guard_contact(dict(row))
-    if denied is not None:
-        return denied
-    task = task_jobs.submit("dm.reply", {"contactId": int(cid), "text": text})
+    except PermissionError as exc:
+        return jsonify({"code": 403, "msg": str(exc)}), 403
+    try:
+        task = task_jobs.submit("dm.reply", {
+            "contactId": int(cid), "text": text, "outboundMessageId": out_id,
+        })
+    except Exception as exc:
+        # 消息已经落库成 pending；任务提交失败必须立刻回滚成 failed，
+        # 否则这条消息没有任何东西会更新它，前端永远显示「发送中」。
+        mark_outbound_failed(out_id, f"发送任务提交失败：{str(exc)[:200]}")
+        return jsonify({
+            "code": 503,
+            "msg": "发送任务提交失败，请稍后重试",
+            "detail": str(exc)[:200],
+        }), 503
     return jsonify({"code": 202, "msg": "私信发送已开始", "data": task}), 202
 
 

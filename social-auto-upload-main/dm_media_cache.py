@@ -19,6 +19,7 @@ NON_MEDIA_CONTENT_TYPES = {
     "application/json", "application/problem+json", "application/xml",
     "text/html", "text/plain",
 }
+IMAGE_MEDIA_SUFFIXES = {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
 
 
 def safe_media_stem(item: dict) -> str:
@@ -29,6 +30,35 @@ def safe_media_stem(item: dict) -> str:
     if stem:
         return stem
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def cached_media(directory: str | Path, stem: str) -> tuple[Path, str] | None:
+    """同一条消息的媒体已经落地时直接复用，不再联网重下。
+
+    ``attach_message_media`` 每轮都会把窗口内的消息重新 attach 一遍，但以前
+    没有任何磁盘检查：于是每轮都把这几十张图重新下一遍（实测 3 个会话
+    29 个文件/轮，单轮被拖到几分钟）。文件按 ``external_message_id`` 命名，
+    命中即复用。``stem-thumb.*``（视频封面）不会被 ``stem.*`` 误命中。
+    """
+    target_dir = Path(directory)
+    if not target_dir.is_dir():
+        return None
+    prefix = f"{stem[:120]}."
+    try:
+        candidates = list(target_dir.iterdir())
+    except OSError:
+        return None
+    for candidate in candidates:
+        if not candidate.name.startswith(prefix) or not candidate.is_file():
+            continue
+        try:
+            if candidate.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        content_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+        return candidate, content_type
+    return None
 
 
 def download_media(
@@ -122,11 +152,18 @@ def attach_message_media(
     *,
     referer: str = "",
     cookie_path: str | Path | None = None,
+    allow_download: bool = True,
+    skip_media_types: tuple[str, ...] = ("video",),
 ) -> dict[str, int]:
     """Download message media and store portable paths relative to ``dm_media``.
 
     媒体下载复用账号的指纹 UA 与代理：``cookie_path`` 缺省时从 ``account``
     里取，保证直连通道与浏览器通道是同一个设备身份、同一个出口 IP。
+
+    ``allow_download=False``：只记账不联网。快轮询每 30 秒一轮，若每轮都去下
+    几十张图/视频，会白烧带宽并把整轮同步拖到几分钟（实测 3 个会话下 29 个文件）。
+    ``skip_media_types``：默认跳过 ``video``。抖音视频私信一般只给封面，下原视频
+    既慢又播不了，界面用占位文案即可。
     """
     skipped = skipped if skipped is not None else {}
     account_key = str(account.get("id") or account.get("userName") or "unknown")
@@ -134,6 +171,7 @@ def attach_message_media(
     root = Path(BASE_DIR) / "dm_media"
     target_dir = root / account_key
     resolved_cookie = str(cookie_path or cookie_path_of(account) or "")
+    skipped_types = {str(t) for t in (skip_media_types or ())}
     downloaded = 0
     failed = 0
     for item in items:
@@ -143,6 +181,22 @@ def attach_message_media(
         if not media_type or (not url and not thumb_url):
             continue
         stem = safe_media_stem(item)
+        # 已经落过盘的图片先复用：这条命中既不联网也不占时间，
+        # 顺手还能把库里丢掉的 media_path 补回来。
+        # 视频不用缓存命中——视频卡片在库里只该是占位/封面，不能被当成
+        # 可播放原片塞回去。
+        if media_type != "video":
+            cached = cached_media(target_dir, stem)
+            if cached is not None:
+                item["media_path"] = cached[0].relative_to(root).as_posix()
+                skipped["媒体复用缓存"] = skipped.get("媒体复用缓存", 0) + 1
+                continue
+        if media_type in skipped_types:
+            skipped["媒体跳过(类型)"] = skipped.get("媒体跳过(类型)", 0) + 1
+            continue
+        if not allow_download:
+            skipped["媒体跳过(未下载)"] = skipped.get("媒体跳过(未下载)", 0) + 1
+            continue
         saved = False
         if url:
             try:
@@ -150,14 +204,25 @@ def attach_message_media(
                     url, target_dir, stem, referer=referer,
                     cookie_path=resolved_cookie,
                 )
-                item["media_path"] = target.relative_to(root).as_posix()
+                relative_path = target.relative_to(root).as_posix()
+                # Douyin often exposes only a poster image for a video card.
+                # Store that image as a cover so the UI does not try to play
+                # a JPEG as a video element.
+                if media_type == "video" and (
+                    _content_type.startswith("image/")
+                    or target.suffix.lower() in IMAGE_MEDIA_SUFFIXES
+                ):
+                    item["media_thumb_path"] = relative_path
+                else:
+                    item["media_path"] = relative_path
                 saved = True
             except Exception:
                 pass
 
         # 抖音视频私信通常只暴露封面，不提供原视频 URL。封面本身仍是
         # 有效媒体，应该在页面显示并支持预览，不能因为缺少原视频而丢弃。
-        if media_type == "video" and thumb_url and thumb_url != url:
+        if media_type == "video" and thumb_url and thumb_url != url \
+                and not item.get("media_thumb_path"):
             try:
                 thumb, _content_type = download_media(
                     thumb_url, target_dir, stem + "-thumb", referer=referer,

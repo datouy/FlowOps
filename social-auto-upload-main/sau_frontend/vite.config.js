@@ -18,10 +18,12 @@ function localAccessTokenPlugin(token) {
           res.end(JSON.stringify({ error: 'loopback only' }))
           return
         }
-        res.statusCode = token ? 200 : 503
+        // 未配置本地令牌是合法状态（回环地址仍然受 Vite 的本机访问保护）。
+        // 使用 204 而不是 503，避免浏览器把一个正常启动过程记为资源错误。
+        res.statusCode = token ? 200 : 204
         res.setHeader('Content-Type', 'application/json; charset=utf-8')
         res.setHeader('Cache-Control', 'no-store')
-        res.end(JSON.stringify(token ? { token } : { error: 'not configured' }))
+        res.end(token ? JSON.stringify({ token }) : '')
       })
     },
   }

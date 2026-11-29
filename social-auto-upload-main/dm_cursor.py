@@ -154,13 +154,24 @@ def save_cursor(
 
 
 def cursor_from_items(items: list[dict]) -> dict:
-    """从一批消息里算出新的游标（取最新的 ID 和时间）。"""
+    """从一批消息里算出新的游标（取最新的 ID 和时间）。
+
+    时间字段要按 ``created_at → sent_at → display_time`` 依次回退：
+    内存里的消息条目只有 ``sent_at``（``created_at`` 是入库时才补的列），
+    只认 ``created_at`` 会让游标永远停在第一次写入的值上——线上就出现过
+    ``last_message_at`` 卡在 13:51 而实际消息已经到 20:21 的情况。
+    """
     newest_at = ""
     newest_id = ""
     for item in items or []:
         if not isinstance(item, dict):
             continue
-        created_at = str(item.get("created_at") or "")
+        created_at = str(
+            item.get("created_at")
+            or item.get("sent_at")
+            or item.get("display_time")
+            or ""
+        )
         message_id = str(item.get("external_message_id") or "")
         if not created_at and not message_id:
             continue
@@ -168,6 +179,32 @@ def cursor_from_items(items: list[dict]) -> dict:
             newest_at = created_at
             newest_id = message_id or newest_id
     return {"lastMessageId": newest_id, "lastMessageAt": newest_at}
+
+
+def advance_cursor(
+    platform: str, account_key: str, items: list[dict] | None = None,
+    *, cursor: dict | None = None,
+) -> dict:
+    """只把游标往前推，不碰分级调度。
+
+    快轮询每 30 秒跑一次、却从不落游标（它直接调 ``_sync_account``，绕过了
+    BaseDmSync 的 ``_update_account_cursor``）——游标不前进，按游标裁剪窗口
+    就没有依据。``cursor`` 可以直接给 ``_sync_account`` 返回的 cursor 字段
+    （那里的 items 还是消息原文，``result["items"]`` 已经是入库结果了）。
+    空批次时保持原值不动。
+    """
+    existing = load_cursor(platform, account_key)
+    fresh = dict(cursor or {}) if cursor else cursor_from_items(items or [])
+    if not fresh.get("lastMessageAt") and not fresh.get("lastMessageId"):
+        return existing
+    return save_cursor(
+        platform, account_key,
+        last_message_id=fresh.get("lastMessageId")
+        or existing.get("lastMessageId") or "",
+        last_message_at=fresh.get("lastMessageAt")
+        or existing.get("lastMessageAt") or "",
+        message_count=int(existing.get("messageCount") or 0),
+    )
 
 
 # ---------------------------------------------------------------- 分级调度
@@ -235,9 +272,17 @@ def save_schedule(
 def update_after_sync(
     platform: str, account_key: str, *, ok: bool, new_messages: int = 0,
     base_interval: int = ACTIVE_ACCOUNT_INTERVAL,
-    now: datetime | None = None,
+    now: datetime | None = None, transient: bool = False,
 ) -> dict:
-    """一轮同步之后更新账号的分级、下次执行时间。"""
+    """一轮同步之后更新账号的分级、下次执行时间。
+
+    ``transient`` 表示本轮失败是**通道**问题（超时/取消/连接抖动），
+    不是账号本身出问题。这种失败：
+      * 不增加 ``fail_streak``（否则一次通道卡死会触发指数退避，
+        把下次执行时间越推越远，最后这个账号永远轮不上）；
+      * 不改分级（cool/active 保持原样）；
+      * 只把 next_due 推后 ``FLOWOPS_DM_TRANSIENT_RETRY``（默认 180 秒）。
+    """
     current = now or _now()
     if ok:
         tier = "active" if int(new_messages or 0) > 0 else "cold"
@@ -251,6 +296,16 @@ def update_after_sync(
                 "%Y-%m-%d %H:%M:%S"
             ),
             last_success_at=current.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+    elif transient:
+        retry_after = max(30, _env_int("FLOWOPS_DM_TRANSIENT_RETRY", 180))
+        state = load_schedule(platform, account_key)
+        schedule = save_schedule(
+            platform, account_key,
+            tier=str(state.get("tier") or "cold"),
+            next_due_at=(current + timedelta(seconds=retry_after)).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            ),
         )
     else:
         state = load_schedule(platform, account_key)

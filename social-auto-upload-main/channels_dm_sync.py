@@ -206,6 +206,12 @@ def _build_items(messages: list[dict], infos: dict[str, dict], account: dict,
             continue
         analyzed = []
         for raw in entries:
+            sent_at = _created_at(raw)
+            if not sent_at:
+                skipped["平台未提供有效消息时间"] = (
+                    skipped.get("平台未提供有效消息时间", 0) + 1
+                )
+                continue
             text, placeholder = _message_text(raw)
             media = _extract_media(raw)
             sender_id = clean_text(raw.get("fromUsername"), 300)
@@ -217,12 +223,14 @@ def _build_items(messages: list[dict], infos: dict[str, dict], account: dict,
                 **media,
                 "sender_id": sender_id,
                 "direction": "outbound" if sender_id == finder_username else "inbound",
-                "created_at": _created_at(raw),
+                "sent_at": sent_at,
             })
-        analyzed.sort(key=lambda item: item["created_at"])
+        if not analyzed:
+            continue
+        analyzed.sort(key=lambda item: item["sent_at"])
         sessions.append((session_id, analyzed))
     sessions.sort(
-        key=lambda item: item[1][-1]["created_at"] if item[1] else "", reverse=True,
+        key=lambda item: item[1][-1]["sent_at"] if item[1] else "", reverse=True,
     )
     sessions = sessions[:max_conversations]
 
@@ -250,7 +258,7 @@ def _build_items(messages: list[dict], infos: dict[str, dict], account: dict,
             if not text:
                 skipped["空消息"] = skipped.get("空消息", 0) + 1
                 continue
-            if history_hours and not is_recent(_created_at(entry["raw"]), history_hours):
+            if history_hours and not is_recent(entry["sent_at"], history_hours):
                 key = f"超出近 {label}"
                 skipped[key] = skipped.get(key, 0) + 1
                 continue
@@ -266,7 +274,7 @@ def _build_items(messages: list[dict], infos: dict[str, dict], account: dict,
                 "account": account_name(account),
                 "external_user_id": session_id,
                 "external_message_id": _message_id(
-                    entry["raw"], session_id, entry["created_at"], text, entry["sender_id"],
+                    entry["raw"], session_id, entry["sent_at"], text, entry["sender_id"],
                 ),
                 "author": nickname if inbound else "我",
                 "content": text,
@@ -278,7 +286,8 @@ def _build_items(messages: list[dict], infos: dict[str, dict], account: dict,
                 "direction": "inbound" if inbound else "outbound",
                 "status": status,
                 "delivery_status": "received" if inbound else "sent",
-                "created_at": entry["created_at"],
+                "sent_at": entry["sent_at"],
+                "time_source": "channels_api",
                 "auto_reply": allow_auto_reply,
                 "intent": dm_ops.detect_intent(text) if allow_auto_reply else "low",
             })

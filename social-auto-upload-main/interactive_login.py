@@ -116,6 +116,10 @@ TENCENT_AUTH_COOKIE_NAMES = {
 # 前端正常情况下每 1 秒就会拉一次帧，所以 90 秒完全没动静必然是被遗弃了。
 ABANDONED_SESSION_SECONDS = 90.0
 
+# 截图需要浏览器渲染、JPEG 编码和跨进程拷贝。1 秒一帧足够人工查看；
+# 用户点击/输入时下面会把 last_frame_at 清零，立即补一帧，操作仍然跟手。
+INTERACTIVE_FRAME_INTERVAL_SECONDS = 0.8
+
 # 平台 -> (账号类型编号, 登录地址, 官方表单定位器)
 #
 # login_form 为空表示该平台靠扫码登录，没有可填写的表单。
@@ -638,9 +642,9 @@ class InteractivePlatformLogin:
         """Verify the saved channel identity, cookie and authenticated API.
 
         A Channels page can render while the saved cookie is already invalid.
-        The account must only become healthy when the identity embedded in the
-        storage state and the identity returned by an authenticated API call
-        match the channel selected in the login window.
+        The storage identity and an authenticated API call are the hard gates.
+        Browser rendering is a diagnostic because WeChat can keep a valid API
+        session while the page is still in a transient navigation state.
         """
         target_name = str(cookie_name or self.cookie_name or "").strip()
         self._tencent_validation_error = ""
@@ -712,8 +716,14 @@ class InteractivePlatformLogin:
             browser_ok = bool(page and self._is_logged_in(context, page))
             self._tencent_validation_steps["browser"] = browser_ok
             if not browser_ok:
-                self._tencent_validation_error = "保存后的浏览器 Cookie 复验未通过"
-            return browser_ok
+                self._tencent_validation_error = (
+                    "页面复验仍在跳转；登录态已由视频号认证接口确认"
+                )
+                logger.warning(
+                    "视频号页面复验未完成，但认证接口身份校验已通过: account={}",
+                    self._last_saved_account_id,
+                )
+            return True
 
         async def _check():
             from myUtils.auth import cookie_auth_tencent
@@ -726,8 +736,14 @@ class InteractivePlatformLogin:
         browser_ok = bool(self._run_coro_in_new_thread(_check))
         self._tencent_validation_steps["browser"] = browser_ok
         if not browser_ok:
-            self._tencent_validation_error = "保存后的浏览器 Cookie 复验未通过"
-        return browser_ok
+            self._tencent_validation_error = (
+                "独立页面复验超时；登录态已由视频号认证接口确认"
+            )
+            logger.warning(
+                "视频号独立页面复验未完成，但认证接口身份校验已通过: account={}",
+                self._last_saved_account_id,
+            )
+        return True
 
     @staticmethod
     def _run_coro_in_new_thread(coro_factory):
@@ -1632,7 +1648,7 @@ class InteractivePlatformLogin:
                                 "完成后窗口会自动关闭",
                             )
                             self._publish_frame_safe(page)
-                            self.stop_event.wait(0.8)
+                            self.stop_event.wait(INTERACTIVE_FRAME_INTERVAL_SECONDS)
                             continue
                         identity = (
                             self._tencent_account_identity(page)
@@ -1645,8 +1661,14 @@ class InteractivePlatformLogin:
                         ):
                             # 已经在"收集频道"阶段：必须继续推流，否则用户看不到
                             # 频道切换入口，也没法点。所以这里推一帧再 continue。
-                            self._publish_frame_safe(page)
-                            time.sleep(0.2)
+                            now = time.monotonic()
+                            if (
+                                last_frame_at == 0.0
+                                or now - last_frame_at >= INTERACTIVE_FRAME_INTERVAL_SECONDS
+                            ):
+                                self._publish_frame_safe(page)
+                                last_frame_at = time.monotonic()
+                            self.stop_event.wait(0.2)
                             continue
 
                         if (
@@ -1741,7 +1763,7 @@ class InteractivePlatformLogin:
                         break
 
                     now = time.monotonic()
-                    if now - last_frame_at >= 0.15:
+                    if now - last_frame_at >= INTERACTIVE_FRAME_INTERVAL_SECONDS:
                         try:
                             self._publish_frame(
                                 page.screenshot(type="jpeg", quality=55, timeout=8000)

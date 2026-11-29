@@ -125,6 +125,23 @@ import ops_center
 app.register_blueprint(ops_center.bp)
 import dm_ops
 app.register_blueprint(dm_ops.bp)
+try:
+    # 启动兜底：把「已落库但没有任何任务在跑」的出站消息标成 failed，
+    # 避免它们永远显示「发送中」（典型成因：任务提交失败/进程重启）。
+    _reconciled = dm_ops.reconcile_stuck_outbound()
+    if _reconciled:
+        print(f"[dm] 启动清理：{_reconciled} 条卡住的出站消息已标记失败")
+except Exception as _dm_reconcile_exc:  # 清理失败不能拖垮启动
+    print(f"[dm] 启动清理跳过：{_dm_reconcile_exc}")
+try:
+    # 强杀/崩溃会留下没人续期的账号租约，不清掉会让后续发送一直「等对方释放」。
+    from utils.account_serial import release_stale_leases
+
+    _released = release_stale_leases()
+    if _released:
+        print(f"[dm] 启动清理：释放 {_released} 个残留账号租约")
+except Exception as _lease_exc:
+    print(f"[dm] 租约清理跳过：{_lease_exc}")
 import douyin_dm_sync
 app.register_blueprint(douyin_dm_sync.bp)
 import xiaohongshu_dm_sync

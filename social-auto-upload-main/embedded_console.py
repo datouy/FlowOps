@@ -35,7 +35,9 @@ from utils.credential_crypto import resolve_credential_path
 
 DEFAULT_URL = "https://creator.douyin.com/creator-micro/data/following/chat"
 VIEWPORT = {"width": 1280, "height": 860}
-FRAME_INTERVAL = 0.35
+# 远端画面只用于人工查看和定位点击点，1 FPS 已足够。用户输入后会立即补帧，
+# 因此不需要在后台持续以接近 3 FPS 的速度截图、编码并占用浏览器进程。
+FRAME_INTERVAL = 0.8
 IDLE_SECONDS = 900
 MAX_SESSIONS = 2
 
@@ -175,14 +177,16 @@ class EmbeddedSession:
                 page.goto(target, wait_until="domcontentloaded", timeout=60000)
             return
 
-    def _drain(self, page) -> None:
+    def _drain(self, page) -> bool:
+        applied = False
         while True:
             try:
                 kind, payload = self.commands.get_nowait()
             except queue.Empty:
-                return
+                return applied
             try:
                 self._apply(page, kind, payload)
+                applied = True
             except Exception as exc:
                 logger.debug("内嵌会话 {} 执行 {} 失败: {}", self.session_id[:8], kind, exc)
                 with self.lock:
@@ -239,8 +243,10 @@ class EmbeddedSession:
                 last = 0.0
                 try:
                     while not self.stop_event.is_set():
-                        self._drain(page)
+                        applied = self._drain(page)
                         now = time.monotonic()
+                        if applied:
+                            last = 0.0
                         if now - last >= FRAME_INTERVAL:
                             self._screenshot(page)
                             last = now

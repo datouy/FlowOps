@@ -12,7 +12,8 @@ export const taskApi = {
 }
 
 export async function waitForTask(taskOrId, {
-  interval = 800,
+  interval = 700,
+  maxInterval = 3000,
   timeout = 15 * 60 * 1000,
   onUpdate = null
 } = {}) {
@@ -20,6 +21,9 @@ export async function waitForTask(taskOrId, {
   if (!id) throw new Error('任务缺少 ID')
   const deadline = Date.now() + timeout
   let task = typeof taskOrId === 'object' ? taskOrId : null
+  // 退避轮询：任务通常在几秒内结束，前几次密一点保证手感；
+  // 长任务则逐步放慢，避免每秒 1 次、一卡十几分钟打出上千个请求。
+  let wait = interval
   while (Date.now() < deadline) {
     if (!task || !TERMINAL.has(task.status)) {
       const response = await taskApi.get(id)
@@ -29,7 +33,8 @@ export async function waitForTask(taskOrId, {
     if (task.status === 'success') return task.result
     if (task.status === 'failed') throw new Error(task.error || '后台任务执行失败')
     if (task.status === 'cancelled') throw new Error('后台任务已取消')
-    await new Promise(resolve => setTimeout(resolve, interval))
+    await new Promise(resolve => setTimeout(resolve, wait))
+    wait = Math.min(maxInterval, Math.round(wait * 1.5))
     task = null
   }
   throw new Error('后台任务等待超时，请到运行状态页查看进度')

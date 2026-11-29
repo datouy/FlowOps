@@ -129,6 +129,23 @@ def now_text() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+# 通道级（不是账号级）的临时失败：超时、被取消、连接抖动。
+# 这些错误下一轮重试就好，不该记到账号头上。
+_TRANSIENT_ERROR_MARKERS = (
+    "等待超时", "通道超时", "超时", "已取消", "timed out", "timeout",
+    "connection reset", "connection aborted", "temporarily unavailable",
+    "正在运行",
+)
+
+
+def is_transient_error(message: Any) -> bool:
+    """这个失败是否属于"通道临时故障"，而不是账号/权限问题。"""
+    text = str(message or "").lower()
+    if not text:
+        return False
+    return any(marker.lower() in text for marker in _TRANSIENT_ERROR_MARKERS)
+
+
 def as_flag(value: Any) -> int:
     return 1 if value in (True, 1, "1", "true", "on", "yes") else 0
 
@@ -351,8 +368,9 @@ def normalize_timestamp(value: Any) -> datetime | None:
 
 
 def timestamp_text(value: Any) -> str:
+    """Format a platform timestamp; missing or invalid values stay unknown."""
     parsed = normalize_timestamp(value)
-    return parsed.strftime("%Y-%m-%d %H:%M:%S") if parsed else now_text()
+    return parsed.strftime("%Y-%m-%d %H:%M:%S") if parsed else ""
 
 
 def is_recent(value: Any, hours: int = 48) -> bool:
@@ -465,6 +483,8 @@ class BaseDmSync:
         self._wake_event = threading.Event()
         self._worker_started = False
         self._next_run_at: float | None = None
+        self._skipped_cold = 0
+        self._cold_skip_logged: set[str] = set()
 
     # ---- 平台钩子 -----------------------------------------------------
     def scan_account(self, settings: dict, account: dict, quick: bool = False) -> dict:
@@ -924,11 +944,17 @@ class BaseDmSync:
         return jsonify({"code": 200, "data": result, "msg": "同步完成"})
 
     # ---- 同步执行 -----------------------------------------------------
-    def _failed_account_result(self, account: dict, message: str) -> dict:
+    def _failed_account_result(
+        self, account: dict, message: str, transient: bool = False,
+    ) -> dict:
         return {
             "ok": False,
             "account": public_account(account),
             "error": message,
+            # transient：通道超时/取消这类"下次重试就好"的失败。
+            # 它不能被算进账号的失败退避，否则一次通道卡死会把这个账号
+            # 的 next_due 越推越远，最后全量同步被自己的惩罚锁死。
+            "transient": bool(transient),
             "scanned": 0,
             "imported": 0,
             "duplicates": 0,
@@ -946,13 +972,56 @@ class BaseDmSync:
             return self.scan_account(settings, account)
         except Exception as exc:
             message = (
-                str(exc) if isinstance(exc, self.error_types)
+                str(exc) if isinstance(self._is_expected_error(exc))
                 else self.friendly_error(exc)
             )
-            return self._failed_account_result(account, message)
+            return self._failed_account_result(
+                account, message, transient=is_transient_error(message),
+            )
+
+    def _is_expected_error(self, exc: BaseException) -> bool:
+        return isinstance(exc, self.error_types)
 
     def _account_key(self, account: dict) -> str:
         return str(account.get("id") or self.account_name(account) or "")[:64]
+
+    def _soonest_due_text(self, accounts: list[dict]) -> str:
+        """这一批账号里最早的下次执行时间，用来解释"为什么本轮没跑"。"""
+        soonest = ""
+        for account in accounts or []:
+            try:
+                state = dm_cursor.load_schedule(self.platform, self._account_key(account))
+            except Exception:
+                continue
+            due = str(state.get("nextDueAt") or "")
+            if due and (not soonest or due < soonest):
+                soonest = due
+        return soonest
+
+    def _log_all_cold_skip(self, trigger: str, accounts: list[dict]) -> None:
+        """本轮所有账号都还没到执行时间（分级调度主动推迟）。
+
+        以前这里每 60 秒打一条 ``accounts=0/0``：既刷屏，又容易被读成
+        "没选账号"（真正的没配账号走的是上面的异常分支）。现在每个账号
+        只在**刚进入冷跳过**时打一条 INFO，其余轮次降到 DEBUG。
+        """
+        due = self._soonest_due_text(accounts)
+        fresh = [
+            account for account in accounts
+            if self._account_key(account) not in self._cold_skip_logged
+        ]
+        if fresh:
+            self.log.info(
+                "trigger={} 本轮跳过：{} 个账号都未到执行时间（最早 {}），"
+                "到点会自动再跑",
+                trigger, len(accounts), due or "—",
+            )
+        else:
+            self.log.debug(
+                "trigger={} 本轮跳过（未到执行时间，最早 {}）", trigger, due or "—",
+            )
+        for account in accounts:
+            self._cold_skip_logged.add(self._account_key(account))
 
     def _scan_accounts(
         self, settings: dict, accounts: list[dict], quick: bool = False,
@@ -1005,6 +1074,10 @@ class BaseDmSync:
                 ]
                 results = [future.result() for future in futures]
         for result in results:
+            if result.get("deferred"):
+                # 这一轮由快轮询代劳了，什么都没做：既不能刷"最后成功时间"，
+                # 也不能动分级（否则会把全量刷新永久推后）。
+                continue
             self._record_account_state(result)
             self._update_account_cursor(result)
         return results
@@ -1035,6 +1108,7 @@ class BaseDmSync:
                 self.platform, key,
                 ok=bool(result.get("ok")),
                 new_messages=int(result.get("imported") or 0),
+                transient=bool(result.get("transient")),
             )
         except Exception as exc:
             logger.warning("更新私信游标失败: {}", exc)
@@ -1240,7 +1314,8 @@ class BaseDmSync:
             # 分级调度会频繁出现"本轮没轮到任何账号"（skipped_all）的情况。
             # 那种轮次不能把"上次成功时间"清空——否则设置页会一直显示"从未成功"，
             # 而账号其实几分钟前刚同步过。
-            if succeeded:
+            # deferred 轮次同理：本轮是快轮询代劳的，别把功劳记到这一轮头上。
+            if [item for item in succeeded if not item.get("deferred")]:
                 settings_update["last_success_at"] = finished_at
             self.save_settings(**settings_update)
             # 所有账号都被分级调度跳过（还没轮到执行）时，
@@ -1251,18 +1326,34 @@ class BaseDmSync:
             skipped_all = not account_results
             if skipped_all:
                 error_summary = ""
-            self.log.info(
-                "trigger={} quick={} accounts={}/{} scanned={} imported={} duplicates={} "
-                "skipped={} ready={} duration={}ms",
-                trigger, trigger in self.quick_triggers, len(succeeded),
-                len(account_results), scanned, imported, duplicates, skipped, ready,
-                duration_ms,
-            )
+            if skipped_all:
+                # 分级调度把本轮账号全推迟了（冷账号还没到 next_due）。
+                # 这跟"没配账号"是两回事：那种情况在上面就抛 SyncError 了。
+                self._log_all_cold_skip(trigger, selected_accounts)
+            deferred = sum(1 for item in account_results if item.get("deferred"))
+            if account_results and deferred == len(account_results):
+                # 全轮都是"快轮询刚扫过"，等于这一路白跑了一次调度：
+                # 不该每分钟刷一条 INFO。
+                self.log.debug(
+                    "trigger={} 本轮 {} 个账号由快轮询代劳，未重复联网", trigger, deferred,
+                )
+            elif account_results:
+                self._cold_skip_logged.clear()
+                self.log.info(
+                    "trigger={} quick={} accounts={}/{} cold_skip={} deferred={} "
+                    "scanned={} imported={} duplicates={} skipped={} ready={} "
+                    "duration={}ms",
+                    trigger, trigger in self.quick_triggers, len(succeeded),
+                    len(account_results), int(getattr(self, "_skipped_cold", 0)),
+                    deferred, scanned, imported, duplicates, skipped, ready,
+                    duration_ms,
+                )
             return {
                 "ok": bool(succeeded) or skipped_all,
                 "partial": bool(incomplete or (failed and succeeded)),
                 "skipped_all": skipped_all,
                 "skipped_cold": int(self._skipped_cold),
+                "deferred": deferred,
                 "trigger": trigger,
                 "quick": trigger in self.quick_triggers,
                 "parallel_workers": min(self.max_workers, max(1, len(selected_accounts))),
