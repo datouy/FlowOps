@@ -158,6 +158,8 @@ import douyin_topics
 douyin_topics.register(app)
 import material_ops
 material_ops.register(app)
+import material_hub
+material_hub.register(app)
 import p0p1_ops
 p0p1_ops.register(app)
 import user_auth
