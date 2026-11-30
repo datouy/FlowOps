@@ -28,10 +28,10 @@ import hashlib
 from typing import Any, Iterable
 
 from session_ledger import (
-    DEVICE_COOKIE_NAMES,
-    SESSION_COOKIE_NAMES,
+    device_cookie_names,
     expiry_from_cookies,
     parse_sid_guard,
+    session_cookie_names,
     sid_guard_from_cookies,
 )
 
@@ -40,6 +40,72 @@ DOUYIN_URLS = (
     "https://creator.douyin.com/creator-micro/home",
     "https://www.douyin.com/",
 )
+
+#: 各平台的"首页级"触达目标。
+#:
+#: 蚁小二对每个平台都有一个授权/发布适配器，保活侧同理：不同平台的登录墙、
+#: 风控墙、设备票完全不是一套东西，用一套文案去猜必然误判。这里按平台给
+#: 「访问哪几个页面」+「什么文案算登录失效」+「什么文案算风控」，
+#: 并且**只做主后台首页级页面**——深访问已被实验证伪（不续期、只加风控）。
+#:
+#: 账号本身走的是该账号的持久 profile + 原指纹 + 原出口 IP，
+#: 所以"打开首页"对平台而言就是账号自己回来看了一眼。
+PLATFORM_TOUCH_TARGETS: dict[int, dict[str, Any]] = {
+    1: {
+        "label": "小红书",
+        "urls": ("https://creator.xiaohongshu.com/",),
+        "login_markers": ("登录创作服务平台", "扫码登录", "手机号登录", "登录后查看"),
+        "risk_markers": ("安全验证", "请完成验证", "滑动验证", "操作频繁", "访问受限"),
+    },
+    2: {
+        "label": "视频号",
+        "urls": ("https://channels.weixin.qq.com/platform",),
+        "login_markers": ("微信扫码登录", "二维码已失效", "请使用微信扫码", "登录后查看"),
+        "risk_markers": ("环境异常", "请完成验证", "操作过于频繁", "访问受限"),
+    },
+    4: {
+        "label": "快手",
+        "urls": ("https://cp.kuaishou.com/profile",),
+        "login_markers": ("扫码登录", "手机号登录", "登录后查看", "请先登录"),
+        "risk_markers": ("安全验证", "请完成验证", "操作频繁", "访问受限"),
+    },
+    5: {
+        "label": "微博",
+        "urls": ("https://weibo.com/",),
+        "login_markers": ("登录后查看", "立即登录", "扫码登录", "登录微博"),
+        "risk_markers": ("安全验证", "身份验证", "访问受限", "异常访问"),
+    },
+    6: {
+        "label": "百家号",
+        "urls": ("https://baijiahao.baidu.com/builder/rc/home",),
+        "login_markers": ("请登录", "登录后查看", "扫码登录", "百度账号登录"),
+        "risk_markers": ("安全验证", "请完成验证", "操作频繁", "访问受限"),
+    },
+    7: {
+        "label": "虎扑",
+        "urls": ("https://www.hupu.com/",),
+        "login_markers": ("登录后查看", "立即登录", "扫码登录", "登录虎扑"),
+        "risk_markers": ("安全验证", "请完成验证", "访问受限", "操作频繁"),
+    },
+    8: {
+        "label": "YouTube",
+        "urls": ("https://studio.youtube.com",),
+        "login_markers": ("Sign in", "登录后查看", "扫码登录"),
+        "risk_markers": ("Verify it", "安全验证", "unusual traffic", "访问受限"),
+    },
+    9: {
+        "label": "TikTok",
+        "urls": ("https://www.tiktok.com/",),
+        "login_markers": ("Log in", "登录后查看", "扫码登录"),
+        "risk_markers": ("Verify", "安全验证", "too many requests", "访问受限"),
+    },
+    10: {
+        "label": "支付宝生活号",
+        "urls": ("https://c.alipay.com/page/life-account/index",),
+        "login_markers": ("请登录", "扫码登录", "登录后查看", "账户登录"),
+        "risk_markers": ("安全验证", "请完成验证", "访问受限", "操作频繁"),
+    },
+}
 
 #: 出现这些文案 = 明确的登录失效
 LOGIN_MARKERS = (
@@ -126,44 +192,85 @@ def classify(
     return "unchanged"
 
 
-def detect_walls(text: str) -> tuple[bool, bool]:
+def detect_walls(
+    text: str,
+    *,
+    login_markers: Iterable[str] = LOGIN_MARKERS,
+    risk_markers: Iterable[str] = RISK_MARKERS,
+) -> tuple[bool, bool]:
     """从页面正文判断 ``(login_wall, risk_wall)``。"""
     body = str(text or "")
     if not body:
         return False, False
-    risk = any(marker in body for marker in RISK_MARKERS)
+    risk = any(marker in body for marker in risk_markers)
     # "验证码登录"是登录页的正常文案，不能算风控
-    login = any(marker in body for marker in LOGIN_MARKERS)
+    login = any(marker in body for marker in login_markers)
     if "验证码登录" in body:
-        risk = any(marker in body for marker in RISK_MARKERS if marker != "验证码")
+        risk = any(marker in body for marker in risk_markers if marker != "验证码")
     return login, risk
 
 
-def window_from_cookies(cookies: Iterable[dict]) -> dict[str, Any]:
-    """会话窗口：优先 ``sid_guard``（抖音），否则回落到会话 cookie 到期时间。"""
+def target_for(platform: int | str | None) -> dict[str, Any] | None:
+    """取该平台的首页级触达配置；未适配的平台返回 ``None``。"""
+    try:
+        return PLATFORM_TOUCH_TARGETS.get(int(platform or 0))
+    except (TypeError, ValueError):
+        return None
+
+
+def supported_platforms() -> tuple[int, ...]:
+    return tuple(sorted({3, *PLATFORM_TOUCH_TARGETS}))
+
+
+def window_from_cookies(cookies: Iterable[dict], platform: int | str | None = None) -> dict[str, Any]:
+    """会话窗口：优先 ``sid_guard``（抖音），否则回落到该平台的会话 cookie 到期时间。
+
+    ``platform`` 让小红书/视频号/快手/微博/百家号也能算出"还剩几天"。
+    名单按平台取，避免同名 cookie 串台（例如 ``sessionid`` 是视频号的、
+    ``SUB`` 是微博的）。
+    """
     parsed = sid_guard_from_cookies(cookies)
     if parsed:
         return {**parsed, "source": "sid_guard"}
-    fallback = expiry_from_cookies(cookies, SESSION_COOKIE_NAMES)
+    fallback = expiry_from_cookies(cookies, session_cookie_names(platform))
     if fallback:
         return {**fallback, "source": "cookie_expiry"}
     return {"issuedAt": "", "expiresAt": "", "validSeconds": 0, "validDays": 0.0, "source": ""}
 
 
-async def touch_douyin(
+async def touch_platform(
     context: Any,
+    platform: int | str,
     *,
     stop_seconds: float = 6.0,
     main_site: bool = True,
     evidence: list[dict[str, Any]] | None = None,
+    urls: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """在已打开的抖音账号上下文里做一次"首页级"触达。
+    """在账号上下文里做一次"首页级"触达，返回证据化的结论。
 
-    调用方负责打开/关闭 context（这样持久 profile、指纹、代理、租约都由
+    这是所有平台的统一实现：**访问哪几个页面由平台配置决定**，判定口径
+    （登录墙 / 风控墙 / 会话续期 / 设备票刷新 / 网络失败）完全一致。
+    调用方负责打开/关闭 context（持久 profile、指纹、代理、租约都由
     ``utils.account_browser`` 统一管），本函数只做导航 + 取证 + 判定。
     """
+    platform_id = int(platform or 0)
+    target = target_for(platform_id) or {}
     evidence = evidence if evidence is not None else []
-    urls = list(DOUYIN_URLS if main_site else DOUYIN_URLS[:1])
+    # 平台专属文案 + 通用文案取并集：平台上多写一句"安全验证"不会漏判，
+    # 少写一句也不会让整类墙失效。
+    login_markers = tuple({*LOGIN_MARKERS, *(target.get("login_markers") or ())})
+    risk_markers = tuple({*RISK_MARKERS, *(target.get("risk_markers") or ())})
+
+    if urls is not None:
+        sequence = [str(url) for url in urls]
+    elif platform_id == 3:
+        sequence = list(DOUYIN_URLS if main_site else DOUYIN_URLS[:1])
+    else:
+        configured = list(target.get("urls") or ())
+        sequence = configured if main_site else configured[:1]
+    if not sequence:
+        raise ValueError(f"平台 {platform_id} 没有配置触达页面")
 
     page = await context.new_page()
 
@@ -186,7 +293,7 @@ async def touch_douyin(
     login_wall = risk_wall = False
     error_kind = ""
     try:
-        for url in urls:
+        for url in sequence:
             try:
                 response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 await page.wait_for_timeout(int(max(1.0, stop_seconds) * 1000))
@@ -195,7 +302,9 @@ async def touch_douyin(
                     body = await page.locator("body").inner_text(timeout=4000)
                 except Exception:
                     body = ""
-                page_login, page_risk = detect_walls(body)
+                page_login, page_risk = detect_walls(
+                    body, login_markers=login_markers, risk_markers=risk_markers,
+                )
                 login_wall = login_wall or page_login
                 risk_wall = risk_wall or page_risk
                 navigation.append({
@@ -218,18 +327,31 @@ async def touch_douyin(
 
     after_cookies = await context.cookies()
     after = cookie_signature(after_cookies)
-    session_changes = diff_cookies(before, after, SESSION_COOKIE_NAMES)
-    device_changes = diff_cookies(before, after, DEVICE_COOKIE_NAMES)
+    session_names = session_cookie_names(platform_id)
+    device_names = device_cookie_names(platform_id)
+    session_changes = diff_cookies(before, after, session_names)
+    device_changes = diff_cookies(before, after, device_names)
+    if not device_changes:
+        # 没有命中已知设备票名单的平台（或平台换了票据名）：只要还有**非会话**
+        # cookie 被重签，就说明这次访问被平台当成一次真实浏览。这比"什么都没变"
+        # 更有信息量，也让新平台不至于永远停在 unchanged。
+        known = set(session_names) | set(device_names)
+        rest = diff_cookies(before, after, {
+            key.split("@", 1)[0] for key in after if key.split("@", 1)[0] not in known
+        })
+        if rest:
+            device_changes = [{**item, "scope": "fallback"} for item in rest[:10]]
     outcome = classify(
         session_changes, device_changes,
         login_wall=login_wall, risk_wall=risk_wall, error_kind=error_kind,
     )
     return {
         "outcome": outcome,
+        "platform": platform_id,
         "navigation": navigation,
         "sessionChanges": session_changes,
         "deviceChanges": device_changes,
-        "window": window_from_cookies(after_cookies),
+        "window": window_from_cookies(after_cookies, platform_id),
         "cookieTotal": len(after),
         "cookieChanged": len(session_changes) + len(device_changes),
         "evidence": evidence,
@@ -238,9 +360,24 @@ async def touch_douyin(
     }
 
 
+async def touch_douyin(
+    context: Any,
+    *,
+    stop_seconds: float = 6.0,
+    main_site: bool = True,
+    evidence: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """抖音触达（``touch_platform`` 的兼容包装，保留旧调用点）。"""
+    return await touch_platform(
+        context, 3,
+        stop_seconds=stop_seconds, main_site=main_site, evidence=evidence,
+    )
+
+
 def probe_platform_label(platform: int | str) -> str:
     return {
         1: "小红书", 2: "视频号", 3: "抖音", 4: "快手", 5: "微博", 6: "百家号",
+        7: "虎扑", 8: "YouTube", 9: "TikTok", 10: "支付宝生活号",
     }.get(int(platform or 0), f"平台{platform}")
 
 

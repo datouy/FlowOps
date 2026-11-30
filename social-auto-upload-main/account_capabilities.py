@@ -30,14 +30,55 @@ def _platform_action(
     return _item(True, "ready", ready_reason)
 
 
+def _publish_capability(
+    platform_type: int,
+    login_ready: bool,
+    login_reason: str,
+    publish_check: dict[str, Any],
+) -> dict[str, Any]:
+    """发布能力 = 平台有入口 + 登录正常 + **该账号最近一次发布自检的结论**。"""
+    if platform_type not in PUBLISHERS:
+        return _item(False, "unsupported", "当前平台没有注册发布入口")
+    if not login_ready:
+        return _item(False, "blocked", f"发布登录不可用：{login_reason}")
+
+    outcome = str(publish_check.get("outcome") or "")
+    reason = str(publish_check.get("reason") or "")
+    checked_at = str(publish_check.get("checkedAt") or "")
+    if outcome in ("ineligible", "login_required"):
+        return _item(False, "blocked", reason or "发布自检未通过：该账号当前没有发布权限")
+    if outcome == "ready":
+        suffix = f"（自检于 {checked_at}）" if checked_at else ""
+        return _item(True, "ready", f"发布页可达，已通过发布自检{suffix}")
+    if outcome in ("risk", "network", "probe_failed"):
+        return _item(
+            False, "unknown",
+            reason or "发布自检没跑通（风控/网络），稍后重试；不影响已排期任务",
+        )
+    if outcome == "unknown":
+        return _item(
+            False, "unknown",
+            reason or "发布页打开了但没定位到上传入口，可能是改版；请点「发布自检」重试",
+        )
+    # 从未自检过：保留"可发布"，但明确标出来这是静态能力
+    return _item(True, "ready", "已注册发布入口，发布登录正常（未做发布自检）")
+
+
 def build_account_capabilities(
-    account: dict[str, Any], dm_state: dict[str, Any] | None = None
+    account: dict[str, Any],
+    dm_state: dict[str, Any] | None = None,
+    publish_check: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Calculate login, publish, verification, comments, DM and identity.
 
     Each capability is derived from its own evidence. In particular, a healthy
     creator-login cookie does not make main-site DM healthy, and either one does
     not imply that comments or remote verification are available.
+
+    ``publish_check`` 是该账号最近一次**发布自检**的结论（见
+    ``publish_eligibility``）。有它的时候，"可发布"就不再是"注册表里注册了
+    这个平台的发布函数"，而是"这个账号刚刚真的打开过发布页"——静态能力不
+    等于这个账号的权限，平台会因为实名/开通/降权把门关掉。
     """
     platform_type = int((account.get("platform") or {}).get("type") or 0)
     cookie_exists = bool((account.get("cookie") or {}).get("exists"))
@@ -57,13 +98,8 @@ def build_account_capabilities(
             "ready" if login_ready else "blocked",
             login_reason,
         ),
-        "publish": _platform_action(
-            platform_type in PUBLISHERS,
-            login_ready,
-            login_reason,
-            unsupported_reason="当前平台没有注册发布入口",
-            blocked_reason=f"发布登录不可用：{login_reason}",
-            ready_reason="已注册发布入口，发布登录正常",
+        "publish": _publish_capability(
+            platform_type, login_ready, login_reason, publish_check or {},
         ),
         "verification": _platform_action(
             supports_verification(platform_type),

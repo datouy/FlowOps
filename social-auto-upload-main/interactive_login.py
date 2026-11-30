@@ -124,14 +124,21 @@ INTERACTIVE_FRAME_INTERVAL_SECONDS = 0.8
 #
 # login_form 为空表示该平台靠扫码登录，没有可填写的表单。
 # video_account_urls 用来判定"已登录"：登录成功后页面会跳到平台首页。
+#
+# 2026-11-30：从"只覆盖抖音/小红书/视频号"扩到全平台一套窗口。
+# 新增平台走统一判定：`auth_cookie_names` 命中 **且** 当前 URL 不在登录页，
+# 才算登录成功。这样平台改版时最差是判不出来（超时重试），不会把未登录
+# 的空白会话当成账号存下来——后者会让账号页显示"正常但发布全失败"。
 PLATFORM_LOGIN_TARGETS = {
     "douyin": {
         "type": 3,
+        "label": "抖音",
         "url": "https://creator.douyin.com/",
         "login_form": 'input[placeholder="请输入手机号"]',
     },
     "xiaohongshu": {
         "type": 1,
+        "label": "小红书",
         # 从主站登录页进入：一次扫码后主站私信会话会同步到创作平台。
         # 只登录创作平台不会得到 web_session，账号看似正常但私信始终不可用。
         "url": "https://www.xiaohongshu.com/explore",
@@ -139,6 +146,7 @@ PLATFORM_LOGIN_TARGETS = {
     },
     "tencent": {
         "type": 2,
+        "label": "视频号",
         # 用真实的登录页地址，直达微信扫码登录界面。
         "url": "https://channels.weixin.qq.com/login.html",
         "login_form": "",
@@ -147,6 +155,93 @@ PLATFORM_LOGIN_TARGETS = {
             "https://channels.weixin.qq.com/platform",
         ),
     },
+    # ---------------- 2026-11-30 扩展：其余平台共用同一套授权窗口 ----------------
+    "kuaishou": {
+        "type": 4,
+        "label": "快手",
+        "url": "https://cp.kuaishou.com/",
+        "login_form": "",
+        # 快手创作平台登录成功后写入会话票与设备票
+        "auth_cookie_names": (
+            "kuaishou.web.cp.api_st", "kuaishou.web.cp.api_ph",
+            "kuaishou.server.web_st", "userId",
+        ),
+        "login_url_hints": ("/login", "passport", "id.kuaishou.com"),
+    },
+    "weibo": {
+        "type": 5,
+        "label": "微博",
+        "url": "https://weibo.com/login.php",
+        "login_form": "",
+        "auth_cookie_names": ("SUB", "SUBP", "SSOLoginState"),
+        "login_url_hints": ("login", "passport", "signin"),
+    },
+    "baijiahao": {
+        "type": 6,
+        "label": "百家号",
+        "url": "https://baijiahao.baidu.com/builder/theme/bjh/login",
+        "login_form": "",
+        "auth_cookie_names": ("BDUSS", "BDUSS_BFESS", "STOKEN"),
+        "login_url_hints": ("login", "passport", "wappass"),
+    },
+    "hupu": {
+        "type": 7,
+        "label": "虎扑",
+        # 官方登录页支持手机号/QQ/微信，落地后自己会跳回 hupu.com
+        "url": (
+            "https://passport.hupu.com/v2/login"
+            "?pcPhone=1&jumpurl=https://www.hupu.com&from=https://www.hupu.com"
+        ),
+        "login_form": "",
+        "auth_cookie_names": ("_HUPUSSOID", "huputiyu", "hupu.mobile.session"),
+        "login_url_hints": ("passport.hupu.com", "/login"),
+    },
+    "youtube": {
+        "type": 8,
+        "label": "YouTube",
+        # Google 账号登录；登录成功后落到 studio.youtube.com
+        "url": "https://studio.youtube.com",
+        "login_form": "",
+        "auth_cookie_names": ("SAPISID", "SSID", "__Secure-3PSID", "SID", "HSID"),
+        "login_url_hints": ("accounts.google.com", "/signin", "/login"),
+    },
+    "tiktok": {
+        "type": 9,
+        "label": "TikTok",
+        "url": "https://www.tiktok.com/login?lang=en",
+        "login_form": "",
+        "auth_cookie_names": ("sessionid", "sessionid_ss", "sid_tt", "sid_guard"),
+        "login_url_hints": ("/login", "passport", "signin"),
+    },
+    "alipay": {
+        "type": 10,
+        "label": "支付宝生活号",
+        # 生活号内容创作后台上线入口；未登录会跳到 auth.alipay.com
+        "url": "https://c.alipay.com/page/life-account/index",
+        "login_form": "",
+        "auth_cookie_names": ("ALIPAYJSESSIONID", "zone", "cna", "JSESSIONID"),
+        "login_url_hints": ("auth.alipay.com", "/login"),
+    },
+}
+
+
+#: 平台登录接口特征：命中即"已登录"的硬证据（对齐蚁小二 hook ``auth_data``）。
+#:
+#: 和 ``auth_cookie_names`` 互为冗余：
+#:   * cookie 名单猜错/平台改名字时，靠它兜底判定；
+#:   * 判定失败时，``_diagnose`` 会把"有没有命中特征、见过哪些 cookie 名"一起
+#:     报给前端 —— 修配置不用再靠猜。
+PLATFORM_AUTH_URL_PATTERNS: dict[str, tuple[str, ...]] = {
+    "douyin": ("/aweme/v1/creator/", "/creator-micro/", "/passport/"),
+    "xiaohongshu": ("/api/sns/web/v1/user/selfinfo", "/api/creator/", "/api/galaxy/"),
+    "tencent": ("mmfinderassistant-bin/auth/", "cgi-bin/mmfinderassistant-bin/"),
+    "kuaishou": ("/rest/cp/creator/", "/rest/wd/", "/rest/plt/"),
+    "weibo": ("/ajax/profile/info", "/ajax/side/", "/ajax/config"),
+    "baijiahao": ("/builder/api/", "/builder/ajax/", "/api/user/"),
+    "hupu": ("bbs.hupu.com/api/", "passport.hupu.com/api/", "/user/info"),
+    "youtube": ("/youtubei/v1/", "/youtubei/v1/notification"),
+    "tiktok": ("/api/user/detail", "/tiktokstudio/api/", "/api/post/"),
+    "alipay": ("/life-account/", "/content-creation/", "c.alipay.com/api"),
 }
 
 
@@ -240,6 +335,12 @@ class InteractivePlatformLogin:
         # 主站是否已从登录按钮页切到真实用户态。主站接口需要页面签名，
         # 直接 request 在有效会话下也可能返回游客态，因此保留界面证据。
         self._xhs_web_logged_in = False
+        # 登录证据：命中"只有登录后才会调"的平台接口 = 最硬的登录证据。
+        # 蚁小二 hook 的是 ``auth_data`` 这类接口；我们做同一件事，但把命中
+        # 情况也暴露给前端——判定失败时能直接看出该补哪个 cookie 名/URL 特征，
+        # 而不是只留一句"超时了"让人去猜。
+        self._auth_evidence: list[str] = []
+        self._observed_cookies: list[str] = []
         # 主站登录会新写 web_session + id_token，但页面偶尔仍保留旧的
         # “登录”按钮。记录会话开始时的凭据摘要，只在值确实变化时才认登录。
         self._xhs_auth_baseline: tuple[str, str] | None = None
@@ -255,19 +356,79 @@ class InteractivePlatformLogin:
 
     @property
     def _platform_label(self) -> str:
-        return {
-            "douyin": "抖音",
-            "xiaohongshu": "小红书",
-            "tencent": "视频号",
-        }.get(self.platform, "抖音")
+        target = PLATFORM_LOGIN_TARGETS.get(self.platform) or {}
+        return str(
+            target.get("label")
+            or {"douyin": "抖音", "xiaohongshu": "小红书", "tencent": "视频号"}
+            .get(self.platform, "平台")
+        )
 
     @property
     def _auth_cookie_names(self) -> set[str]:
+        target = PLATFORM_LOGIN_TARGETS.get(self.platform) or {}
+        configured = target.get("auth_cookie_names")
+        if configured:
+            return {str(name) for name in configured}
         if self.platform == "xiaohongshu":
             return XHS_AUTH_COOKIE_NAMES
         if self.platform == "tencent":
             return TENCENT_AUTH_COOKIE_NAMES
         return DOUYIN_AUTH_COOKIE_NAMES
+
+    @property
+    def _login_url_hints(self) -> tuple[str, ...]:
+        target = PLATFORM_LOGIN_TARGETS.get(self.platform) or {}
+        return tuple(str(hint).lower() for hint in (target.get("login_url_hints") or ()))
+
+    @property
+    def _auth_url_patterns(self) -> tuple[str, ...]:
+        target = PLATFORM_LOGIN_TARGETS.get(self.platform) or {}
+        configured = target.get("auth_url_patterns")
+        if configured:
+            return tuple(str(item) for item in configured)
+        return PLATFORM_AUTH_URL_PATTERNS.get(self.platform, ())
+
+    def _observe_cookies(self, names: set[str]) -> None:
+        """记录观察到的 cookie 名（只记名，不记值），用于失败诊断。"""
+        self._observed_cookies = sorted(str(name) for name in names)[:40]
+
+    def _diagnose(self, head: str) -> str:
+        """把"为什么没判成功"说清楚，方便直接补配置。"""
+        parts: list[str] = []
+        patterns = self._auth_url_patterns
+        if self._auth_evidence:
+            parts.append("已捕捉登录接口：" + "、".join(self._auth_evidence[:3]))
+        else:
+            parts.append(
+                "未捕捉到登录接口（特征："
+                + ("、".join(patterns[:3]) if patterns else "未配置 auth_url_patterns")
+                + "）"
+            )
+        if self._observed_cookies:
+            missing = sorted(self._auth_cookie_names - set(self._observed_cookies))
+            parts.append("已见 " + "、".join(self._observed_cookies[:5]))
+            if missing:
+                parts.append("未见会话票 " + "、".join(missing[:5]))
+        else:
+            parts.append("未读到任何 cookie（页面可能没加载完）")
+        return f"{head}（诊断：{'；'.join(parts)}）"
+
+    def _on_login_page(self, page) -> bool:
+        """当前 URL 是否仍停在官方登录页。
+
+        新增平台（快手/微博/百家号/虎扑/YouTube/TikTok/支付宝）没有做平台级
+        交叉验证，所以判成功必须两个信号同时成立：命中会话 cookie **且**
+        已经离开登录页。少这一条，平台给匿名访客发的同名 cookie 就会把
+        "刚打开的空窗口"判成登录成功，存下一份废凭据。
+        """
+        hints = self._login_url_hints
+        if not hints or page is None:
+            return False
+        try:
+            url = str(page.url or "").lower()
+        except Exception:
+            return False
+        return any(hint in url for hint in hints)
 
     @property
     def _platform_type(self) -> int:
@@ -330,6 +491,12 @@ class InteractivePlatformLogin:
                 "version": self.frame_version,
                 "cookie_name": self.cookie_name,
                 "saved_count": self.saved_count,
+                "platform": self.platform,
+                "platformLabel": self._platform_label,
+                # 判定诊断：只给 cookie **名** 与接口路径，不含任何值
+                "authEvidence": list(self._auth_evidence[:5]),
+                "authCookieNames": sorted(self._auth_cookie_names)[:10],
+                "observedCookies": list(self._observed_cookies[:12]),
                 "expires_in": max(
                     0,
                     int(self.timeout_seconds - (time.monotonic() - self.created_at)),
@@ -1030,7 +1197,13 @@ class InteractivePlatformLogin:
 
         if self.platform == "xiaohongshu":
             return self._xhs_logged_in(context, names, page, cookies)
+        self._observe_cookies(names)
         if not (names & self._auth_cookie_names):
+            # 只看"命中平台接口"不行：匿名页面同样会调这些 API（快手登录页就是），
+            # 一旦据此判成功，就会把一份没有会话票的废凭据存成账号——之后发布全失败，
+            # 还查不出原因。接口证据只用于诊断，以及在会话票命中时加权（见下）。
+            return False
+        if self._on_login_page(page) and not self._auth_evidence:
             return False
         return True
 
@@ -1528,6 +1701,24 @@ class InteractivePlatformLogin:
                     context.add_init_script(path=str(stealth_path))
                 page = context.new_page()
                 page.on("dialog", lambda dialog: dialog.dismiss())
+                # 登录接口取证：命中平台"只有登录后才会调"的接口就是硬证据。
+                def _on_auth_response(response) -> None:
+                    try:
+                        url = str(response.url or "")
+                        if not url or len(self._auth_evidence) >= 20:
+                            return
+                        patterns = self._auth_url_patterns
+                        if not patterns or not any(item in url for item in patterns):
+                            return
+                        if int(getattr(response, "status", 0) or 0) >= 400:
+                            return
+                        entry = url.split("?", 1)[0][:160]
+                        if entry not in self._auth_evidence:
+                            self._auth_evidence.append(entry)
+                    except Exception:
+                        pass
+
+                context.on("response", _on_auth_response)
 
                 if self.platform == "xiaohongshu":
                     self._xhs_auth_baseline = self._xhs_auth_signature(
@@ -1616,7 +1807,9 @@ class InteractivePlatformLogin:
 
                 while not self.stop_event.is_set():
                     if time.monotonic() - self.created_at >= self.timeout_seconds:
-                        self._set_state("expired", "官方登录窗口已超时，请重新打开")
+                        self._set_state(
+                            "expired", self._diagnose("官方登录窗口已超时，请重新打开"),
+                        )
                         break
 
                     for _ in range(20):

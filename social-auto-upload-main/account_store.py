@@ -106,6 +106,37 @@ PLATFORMS: dict[int, dict[str, Any]] = {
         "id_storage": ("userId", "user_id"),
         "id_cookies": ("BDUSS",),
     },
+    # ---- 2026-11-30 扩矩阵：新增平台的稳定身份 ----
+    # 只收"账号级稳定且不敏感"的标识：
+    #   * YouTube 的 SAPISID/SID、TikTok 的 sessionid、支付宝的 ALIPAYJSESSIONID
+    #     都是**凭据本身或会话票据**（会轮换），当身份会导致"每次登录都判成新号"，
+    #     而且等于把凭据明文抄进数据库列，所以 id_cookies 故意留空；
+    #   * 拿不到强身份时 extract_identity 返回空，账号按 cookie 文件去重，
+    #     不会误合并。
+    7: {
+        "key": "hupu",
+        "label": "虎扑",
+        "id_storage": ("uid", "userId", "user_id"),
+        "id_cookies": ("huputiyu",),
+    },
+    8: {
+        "key": "youtube",
+        "label": "YouTube",
+        "id_storage": ("USER_ID", "userId", "CHANNEL_ID"),
+        "id_cookies": (),
+    },
+    9: {
+        "key": "tiktok",
+        "label": "TikTok",
+        "id_storage": ("user_id", "userId", "USER_ID"),
+        "id_cookies": (),
+    },
+    10: {
+        "key": "alipay",
+        "label": "支付宝生活号",
+        "id_storage": ("userId", "user_id"),
+        "id_cookies": (),
+    },
 }
 
 PLATFORM_BY_KEY = {meta["key"]: pid for pid, meta in PLATFORMS.items()}

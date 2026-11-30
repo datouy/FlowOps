@@ -19,8 +19,13 @@
 抖音     36h ±30%            设备票（bd_ticket_guard_*）1~5 天
 小红书   24h ±30%
 视频号   30h ±30%（串行）    多开会互相挤下线
-其他     48h ±30%
+快手/微博/百家号 48h ±30%
 ======  ==================  ============================
+
+**每个平台都是"首页级真触达"，不是只回一个 bool**：探针会用该账号的持久
+profile 打开平台后台首页，比对会话 cookie 与设备票的差量，并把窗口到期时间
+写进账本。这样 ``daysLeft`` / ``deviceRefreshed30d`` 在非抖音账号上也有值，
+窗口预警才覆盖全部账号（``FLOWOPS_KEEPER_PLATFORM_TOUCH=0`` 可退回纯存活校验）。
 
 只在 ``FLOWOPS_KEEPER_ACTIVE_HOURS``（默认 8-23）内触达，避免 24h 均匀心跳的机器特征。
 """
@@ -28,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import os
 import threading
 import time
@@ -44,7 +50,8 @@ from db_utils import connect
 from utils.account_serial import account_key, account_serial
 
 # 平台 → 基线小时数
-BASE_HOURS = {1: 24.0, 2: 30.0, 3: 36.0, 4: 48.0, 5: 48.0, 6: 48.0}
+BASE_HOURS = {1: 24.0, 2: 30.0, 3: 36.0, 4: 48.0, 5: 48.0, 6: 48.0,
+              7: 48.0, 8: 48.0, 9: 48.0, 10: 48.0}
 
 #: 串行平台：同一时刻只允许一个探针（视频号多开会互相踢）
 SERIAL_PLATFORMS = {2}
@@ -84,7 +91,10 @@ def enabled() -> bool:
 def base_hours(platform: int | str) -> float:
     """单个平台的基线间隔，支持 ``FLOWOPS_KEEPER_HOURS_DOUYIN=12`` 这类覆盖。"""
     platform_id = int(platform or 0)
-    names = {1: "XHS", 2: "CHANNELS", 3: "DOUYIN", 4: "KS", 5: "WEIBO", 6: "BAIJIAHAO"}
+    names = {
+        1: "XHS", 2: "CHANNELS", 3: "DOUYIN", 4: "KS", 5: "WEIBO",
+        6: "BAIJIAHAO", 7: "HUPU", 8: "YOUTUBE", 9: "TIKTOK", 10: "ALIPAY",
+    }
     override = os.environ.get(f"FLOWOPS_KEEPER_HOURS_{names.get(platform_id, 'OTHER')}", "")
     if override:
         try:
@@ -129,6 +139,12 @@ def max_concurrency() -> int:
 
 def probe_headless() -> bool:
     raw = str(os.environ.get("FLOWOPS_KEEPER_HEADLESS", "1")).strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def platform_touch_enabled() -> bool:
+    """非抖音平台的"首页级触达"开关；关掉后退回纯存活校验。"""
+    raw = str(os.environ.get("FLOWOPS_KEEPER_PLATFORM_TOUCH", "1")).strip().lower()
     return raw not in ("0", "false", "no", "off")
 
 
@@ -288,8 +304,51 @@ async def _touch_douyin(cookie_path: Path, account: dict) -> dict[str, Any]:
     return result
 
 
-async def _touch_other(account: dict) -> dict[str, Any]:
-    """非抖音平台：复用既有存活校验（它本身会开持久 profile 并回写登录态）。"""
+async def _touch_generic(cookie_path: Path, account: dict) -> dict[str, Any]:
+    """非抖音平台：用该账号的持久 profile 做一次"首页级"触达。
+
+    与抖音那条链路完全同构：同一份持久 profile、同一套指纹/代理、同一把
+    租约，区别只是访问哪些页面、哪些文案算登录墙/风控墙由平台配置决定
+    （``session_probe.PLATFORM_TOUCH_TARGETS``）。触达后同样把登录态回写
+    加密快照，保证 ``.enc`` / 共享分片拿到的是最新一份。
+
+    为什么不能只用 ``check_cookie``：它只回一个 bool，账本里就只剩
+    ``checked_only``，既没有会话窗口（``daysLeft`` 永远为空），也没有设备票
+    刷新证据——账号管理页上除了抖音全是"无证据"，窗口预警形同虚设。
+    """
+    from patchright.async_api import async_playwright
+
+    from utils.account_browser import (
+        persistent_account_context,
+        save_account_storage_state,
+    )
+
+    platform = int(account.get("type") or 0)
+    evidence: list[dict[str, Any]] = []
+    async with async_playwright() as playwright:
+        async with persistent_account_context(
+            playwright,
+            cookie_path,
+            account_id=account.get("id"),
+            headless=probe_headless(),
+            channel="chromium",
+        ) as context:
+            result = await session_probe.touch_platform(
+                context,
+                platform,
+                stop_seconds=_env_float("FLOWOPS_KEEPER_STOP_SECONDS", 6.0),
+                evidence=evidence,
+            )
+            try:
+                await save_account_storage_state(context, cookie_path, merge_existing=True)
+            except Exception as exc:
+                logger.debug("保活触达后回写登录态失败（不影响本次判定）: {}", exc)
+    result["evidence"] = evidence
+    return result
+
+
+async def _touch_other(cookie_path: Path, account: dict) -> dict[str, Any]:
+    """没有触达配置的平台：复用既有存活校验（它本身会开持久 profile）。"""
     from myUtils.auth import check_cookie
 
     alive = bool(await check_cookie(account.get("type"), account.get("filePath")))
@@ -304,6 +363,29 @@ async def _touch_other(account: dict) -> dict[str, Any]:
         "alive": alive,
         "error": "" if alive else "存活校验未通过",
     }
+
+
+def platform_runner(platform: int | str):
+    """选取该平台这一轮应该用的触达实现（统一签名 ``(cookie_path, account)``）。"""
+    platform_id = int(platform or 0)
+    if platform_id == 3:
+        return _touch_douyin
+    if platform_touch_enabled() and session_probe.target_for(platform_id) is not None:
+        return _touch_generic
+    return _touch_other
+
+
+def _account_only(runner: Any) -> bool:
+    """探针只接受 ``account`` 一个参数？（兼容单测/自定义探针的旧签名）"""
+    try:
+        params = [
+            item for item in inspect.signature(runner).parameters.values()
+            if item.kind in (item.POSITIONAL_ONLY, item.POSITIONAL_OR_KEYWORD)
+            and item.default is item.empty
+        ]
+    except (TypeError, ValueError):
+        return False
+    return len(params) == 1
 
 
 def _has_warm_session(account_id: int) -> bool:
@@ -350,11 +432,11 @@ async def touch_account(account: dict, *, probe: Any = None) -> dict[str, Any]:
 
     result: dict[str, Any]
     try:
-        runner = probe or (_touch_douyin if platform == 3 else _touch_other)
-        if runner is _touch_douyin:
-            result = await runner(cookie_path, account)
-        else:
+        runner = probe or platform_runner(platform)
+        if _account_only(runner):
             result = await runner(account)
+        else:
+            result = await runner(cookie_path, account)
     except Exception as exc:
         logger.warning("账号 {} 保活触达异常: {}", account_id, exc)
         result = {
@@ -477,7 +559,36 @@ def _maybe_warn(account: dict, payload: dict[str, Any]) -> None:
 def session_probe_label(platform: Any) -> str:
     return {
         1: "小红书", 2: "视频号", 3: "抖音", 4: "快手", 5: "微博", 6: "百家号",
+        7: "虎扑", 8: "YouTube", 9: "TikTok", 10: "支付宝生活号",
     }.get(int(platform or 0), f"平台{platform}")
+
+
+#: 已知的登录窗口上限（天）+ 依据。只有抖音有自描述的 ``sid_guard``（60 天固定窗口），
+#: 其余平台没有这种字段，窗口只能按会话 cookie 的 expires 换算——所以这里不编数字。
+KNOWN_WINDOW_DAYS: dict[int, tuple[float, str]] = {
+    3: (60.0, "sid_guard 固定窗口"),
+}
+
+
+def platform_keepalive() -> list[dict[str, Any]]:
+    """给"添加账号"对话框用：这个平台多久触达一次、窗口最长多久。
+
+    蚁小二在授权入口直接写"最长 24 小时在线 / 7×24 在线"；我们对应给出
+    「触达频率 + 窗口上限 + 预警阈值」，数字全部来自调度配置与实测口径，
+    没有实测依据的就不写死（``maxWindowDays=None`` → 前端显示"按会话有效期换算"）。
+    """
+    rows: list[dict[str, Any]] = []
+    for platform in sorted(BASE_HOURS):
+        max_days, source = KNOWN_WINDOW_DAYS.get(platform, (None, "按平台会话有效期自动换算"))
+        rows.append({
+            "platform": platform,
+            "label": session_probe_label(platform),
+            "touchHours": round(base_hours(platform), 1),
+            "maxWindowDays": max_days,
+            "windowSource": source,
+            "warnDays": round(warn_days(), 1),
+        })
+    return rows
 
 
 # --------------------------------------------------------------- 对外入口
@@ -686,6 +797,7 @@ def _build_keeper_status(limit: int = 50) -> dict[str, Any]:
         "warnDays": warn_days(),
         "pollSeconds": poll_seconds(),
         "baseHours": {session_probe_label(key): base_hours(key) for key in BASE_HOURS},
+        "platformKeepalive": platform_keepalive(),
         "lastRound": last_round,
         "accounts": items,
     }

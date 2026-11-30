@@ -287,6 +287,19 @@ async def check_cookie(type, file_path):
         case 6:
             from uploader.baijiahao_uploader.main import cookie_auth as baijiahao_cookie_auth
             return await baijiahao_cookie_auth(str(Path(BASE_DIR / "cookiesFile" / file_path)))
+        # ---- 2026-11-30 扩矩阵：适配器早就在 uploader/ 下，补齐判活入口 ----
+        case 7:
+            from uploader.hupu_uploader.main import cookie_auth as hupu_cookie_auth
+            return await hupu_cookie_auth(str(Path(BASE_DIR / "cookiesFile" / file_path)))
+        case 8:
+            from uploader.youtube_uploader.main import cookie_auth as youtube_cookie_auth
+            return await youtube_cookie_auth(str(Path(BASE_DIR / "cookiesFile" / file_path)))
+        case 9:
+            from uploader.tk_uploader.main import cookie_auth as tiktok_cookie_auth
+            return await tiktok_cookie_auth(str(Path(BASE_DIR / "cookiesFile" / file_path)))
+        case 10:
+            from uploader.alipay_uploader.main import cookie_auth as alipay_cookie_auth
+            return await alipay_cookie_auth(str(Path(BASE_DIR / "cookiesFile" / file_path)))
         case _:
             return False
 

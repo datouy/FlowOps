@@ -64,6 +64,68 @@ DEVICE_COOKIE_NAMES = (
     "kuaishou.web.cp.api_ph", "wxuin",
 )
 
+#: 平台专属会话 cookie。
+#:
+#: 抖音有 ``sid_guard`` 可以直接读出"签发时间 + 有效秒数"，其余平台都没有
+#: 这样的自描述字段，只能看会话 cookie 自己的 ``expires``。把这层名单按平台
+#: 拆开（而不是用一张大名单），一是避免 A 平台的同名 cookie 干扰 B 平台的
+#: 判定，二是让 ``daysLeft`` 在非抖音账号上也有值——否则账号卡片上除了抖音
+#: 全是"无证据"，窗口预警对多数账号等于没有。
+PLATFORM_SESSION_COOKIES: dict[int, tuple[str, ...]] = {
+    1: ("web_session", "galaxy_creator_session_id", "access_token"),      # 小红书
+    2: ("sessionid", "sessionid_ss", "wxuin", "wxtokenkey"),              # 视频号
+    3: ("sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt"),     # 抖音
+    4: ("kuaishou.web.cp.api_st", "kuaishou.server.web_st", "userId"),    # 快手
+    5: ("SUB", "SUBP", "SSOLoginState"),                                  # 微博
+    6: ("BDUSS", "BDUSS_BFESS", "STOKEN"),                                # 百家号
+    7: ("_HUPUSSOID", "huputiyu", "hupu.mobile.session"),                 # 虎扑
+    8: ("SAPISID", "SSID", "__Secure-3PSID"),                             # YouTube
+    9: ("sessionid", "sessionid_ss", "sid_guard"),                        # TikTok
+    10: ("ALIPAYJSESSIONID", "zone"),                                     # 支付宝生活号
+}
+
+#: 平台专属设备票：刷新它们 = 这次访问被平台当成一次真实浏览。
+PLATFORM_DEVICE_COOKIES: dict[int, tuple[str, ...]] = {
+    1: ("a1", "webId", "xsecappid", "acw_tc", "x-user-id-creator.xiaohongshu.com"),
+    2: ("wxuin", "wxtokenkey", "uuid", "rand_info"),
+    4: ("kuaishou.web.cp.api_ph", "did", "didv", "clientid"),
+    5: ("SSOLoginState", "SRT", "SUHB"),
+    6: ("BAIDUID", "BAIDUID_BFESS", "H_PS_PSSID"),
+    7: ("__curargs", "hupu_uid", "cookie_uuid"),
+    8: ("NID", "1P_JAR", "SIDCC", "__Secure-1PSIDCC"),
+    9: ("tt_webid_v2", "ttwid", "msToken"),
+    10: ("cna", "xlly_s", "session.cookie"),
+}
+
+
+def session_cookie_names(platform: int | str | None = None) -> tuple[str, ...]:
+    """会话 cookie 名单 = 通用名单 + 该平台名单（去重、保持顺序）。"""
+    try:
+        platform_id = int(platform or 0)
+    except (TypeError, ValueError):
+        platform_id = 0
+    extra = PLATFORM_SESSION_COOKIES.get(platform_id, ())
+    seen: dict[str, None] = {}
+    for name in (*SESSION_COOKIE_NAMES, *extra):
+        seen.setdefault(str(name), None)
+    return tuple(seen)
+
+
+def device_cookie_names(platform: int | str | None = None) -> tuple[str, ...]:
+    """设备票名单；会话 cookie 不会被重复算成设备证据。"""
+    try:
+        platform_id = int(platform or 0)
+    except (TypeError, ValueError):
+        platform_id = 0
+    sessions = set(session_cookie_names(platform_id))
+    seen: dict[str, None] = {}
+    for name in (*DEVICE_COOKIE_NAMES, *PLATFORM_DEVICE_COOKIES.get(platform_id, ())):
+        text = str(name)
+        if text in sessions:
+            continue
+        seen.setdefault(text, None)
+    return tuple(seen)
+
 SCHEMA_LOCK = threading.Lock()
 _INITIALIZED: set[str] = set()
 

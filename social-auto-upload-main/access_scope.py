@@ -38,6 +38,7 @@ from db_utils import connect
 PLATFORM_LABELS = {
     1: "小红书", 2: "视频号", 3: "抖音",
     4: "快手", 5: "微博", 6: "百家号",
+    7: "虎扑", 8: "YouTube", 9: "TikTok", 10: "支付宝生活号",
 }
 
 # 账号行里可能出现的标识字段。
@@ -193,7 +194,7 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
         "/accounts/slots", "/interactiveLogin", "/login", "/loginPrepare",
         "/loginVerify", "/uploadCookie", "/downloadCookie", "/deleteAccount",
         "/getValidAccounts", "/patrol", "/verify", "/updateUserinfo",
-        "/api/v2/tasks/accounts",
+        "/api/v2/tasks/accounts", "/api/v2/publish-checks",
     ), (runtime_config.PERM_ACCOUNT_MANAGE,)),
     (frozenset({"GET"}), ("/getAccounts", "/account-status"), (
         runtime_config.PERM_CONTENT_EDIT,

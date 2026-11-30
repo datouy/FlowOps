@@ -97,6 +97,58 @@ PLATFORM_META: dict[int, dict[str, Any]] = {
         "tags_max": 8,
         "desc_max": 1000,
     },
+    # ---- 2026-11-30 扩矩阵：仓库里本来就有适配器，只是一直没接进注册表 ----
+    7: {
+        "name": "虎扑",
+        "supports_timer": False,
+        "supports_draft": False,
+        "verification_supported": False,
+        "supports_image_text": False,
+        "supports_article": False,
+        "supports_remote_manage": False,
+        # uploader 内部 max_title_length=40 / min_title_length=4
+        "title_max": 40,
+        "tags_max": 8,
+        "desc_max": 1000,
+    },
+    8: {
+        "name": "YouTube",
+        "supports_timer": False,
+        "supports_draft": False,
+        "verification_supported": False,
+        "supports_image_text": False,
+        "supports_article": False,
+        "supports_remote_manage": False,
+        # YouTube 标题上限 100 字符、简介 5000 字符
+        "title_max": 100,
+        "tags_max": 15,
+        "desc_max": 5000,
+    },
+    9: {
+        "name": "TikTok",
+        "supports_timer": False,
+        "supports_draft": False,
+        "verification_supported": False,
+        "supports_image_text": False,
+        "supports_article": False,
+        "supports_remote_manage": False,
+        # 文案按英文站点口径：标题进 caption，2200 字符上限
+        "title_max": 100,
+        "tags_max": 10,
+        "desc_max": 2200,
+    },
+    10: {
+        "name": "支付宝生活号",
+        "supports_timer": False,
+        "supports_draft": False,
+        "verification_supported": False,
+        "supports_image_text": False,
+        "supports_article": False,
+        "supports_remote_manage": False,
+        "title_max": 30,
+        "tags_max": 8,
+        "desc_max": 1000,
+    },
 }
 
 PLATFORM_NAMES: dict[int, str] = {k: v["name"] for k, v in PLATFORM_META.items()}
@@ -305,7 +357,33 @@ PUBLISHERS: dict[int, Callable[..., None]] = {
     4: _publish_kuaishou,
     5: _publish_weibo,
     6: _publish_baijiahao,
+    7: lambda **kw: _publish_simple(7, **kw),
+    8: lambda **kw: _publish_simple(8, **kw),
+    9: lambda **kw: _publish_simple(9, **kw),
+    10: lambda **kw: _publish_simple(10, **kw),
 }
+
+
+def _publish_simple(platform: int, **kw) -> list[dict]:
+    """虎扑 / YouTube / TikTok / 支付宝生活号：单文件单账号，无定时/草稿语义。
+
+    封面沿用微博/百家号那条链：``_ensure_thumbnail`` 会校验传入的封面、
+    必要时从视频首帧生成，返回可直接交给 uploader 的路径。不这么做的话，
+    前端传进来的裸文件名在 uploader 里会被当成相对路径解析失败。
+    """
+    from publish_jobs import _ensure_thumbnail
+
+    from myUtils.postVideo import post_video_simple
+
+    return post_video_simple(
+        platform,
+        title=kw["title"],
+        files=kw["files"],
+        tags=kw["tags"],
+        account_file=kw["account_list"],
+        desc=kw.get("desc", ""),
+        thumbnail_path=_ensure_thumbnail(kw["files"], kw),
+    )
 
 
 def get_publisher(platform_type: int) -> Callable[..., None]:
