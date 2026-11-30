@@ -340,6 +340,7 @@ const navigationItems = computed(() => [
   { path: '/inbox', label: '收件箱', icon: ChatDotRound, visible: userStore.can('message.operate') },
   { path: '/console', label: '官方私信', icon: Monitor, visible: userStore.can('message.operate') },
   { path: '/insights', label: '洞察', icon: DataLine, visible: userStore.can('publish.execute') },
+  { path: '/material-hub', label: '素材搜索', icon: Search, visible: userStore.can('material.write') },
 ].filter(item => item.visible))
 
 const pageTitles = {
@@ -348,6 +349,7 @@ const pageTitles = {
   '/inbox': '收件箱',
   '/console': '官方私信',
   '/insights': '洞察',
+  '/material-hub': '素材搜索',
   '/settings': '设置',
 }
 

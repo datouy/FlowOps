@@ -6,6 +6,7 @@ const Inbox = () => import('../views/Inbox.vue')
 const Insights = () => import('../views/Insights.vue')
 const WorkspaceSettings = () => import('../views/WorkspaceSettings.vue')
 const OfficialConsole = () => import('../views/OfficialConsole.vue')
+const MaterialHub = () => import('../views/MaterialHub.vue')
 
 const redirectWithView = (path, view) => to => ({
   path,
@@ -19,6 +20,7 @@ const routes = [
   { path: '/inbox', name: 'Inbox', component: Inbox },
   { path: '/console', name: 'OfficialConsole', component: OfficialConsole },
   { path: '/insights', name: 'Insights', component: Insights },
+  { path: '/material-hub', name: 'MaterialHub', component: MaterialHub },
   { path: '/settings', name: 'Settings', component: WorkspaceSettings },
 
   // Compatibility routes: bookmarks and integrations keep working while the
