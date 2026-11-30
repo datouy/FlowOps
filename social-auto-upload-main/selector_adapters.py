@@ -115,16 +115,40 @@ def adapter_versions() -> dict[str, str]:
     return versions
 
 
+def _remote_url_allowed(base: str) -> tuple[bool, str]:
+    """远端适配源必须走 TLS；回环地址允许 http，方便本地联调。
+
+    适配包是**数据**（选择器 + 断言），不是代码——这是本项目对
+    "蚁小二远程 RPA 包在 vm 里跑"的回答：改版时能热更新，但没有任何
+    执行能力。数据也必须防篡改，所以这里再补一道传输层约束：
+    明文 HTTP 的适配包即便 HMAC 对得上，也可能被整体替换成"另一个
+    合法签名"的旧包（重放到有漏洞的版本），TLS 是重放成本最低的防线。
+    """
+    from urllib.parse import urlparse
+
+    parsed = urlparse(base)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https":
+        return True, ""
+    if parsed.scheme == "http" and host in {"127.0.0.1", "::1", "localhost"}:
+        return True, ""
+    return False, f"FLOWOPS_ADAPTER_URL 必须是 https（回环地址可用 http）：{parsed.scheme}://{host}"
+
+
 def refresh_from_remote(timeout: float = 15.0) -> dict:
     """远端拉取适配包。
 
     选择器会在浏览器里执行，因此开启远端源后必须配置 HMAC 密钥，并携带
     ``X-FlowOps-Version``。文件先写临时文件再原子替换，避免进程中断留下半份 YAML。
+    地址必须是 https（回环例外）——见 :func:`_remote_url_allowed`。
     """
     base = str(os.environ.get("FLOWOPS_ADAPTER_URL") or "").strip().rstrip("/")
     secret = str(os.environ.get("FLOWOPS_ADAPTER_KEY") or "")
     if not base:
         return {"updated": 0, "error": "未配置 FLOWOPS_ADAPTER_URL"}
+    allowed, reason = _remote_url_allowed(base)
+    if not allowed:
+        return {"updated": 0, "error": reason}
     if not secret:
         return {"updated": 0, "error": "远端适配包必须配置 FLOWOPS_ADAPTER_KEY"}
     import urllib.request

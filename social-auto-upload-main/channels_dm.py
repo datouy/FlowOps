@@ -180,25 +180,34 @@ class ChannelsClient:
         }
 
     def find_post(self, title: str, post_id: str = "") -> dict:
-        """Read one post's current platform stage through Channels' list API."""
+        """Read one post's current platform stage through Channels' list API.
+
+        ``query`` 的模糊搜索并不可靠：实测带连字符/符号的标题会被服务端过滤成
+        空列表，于是"已发成功"被误判成 notfound。所以先带标题查，查不到再不带
+        query 拉第一页本地匹配——后者才是判定的主路径。
+        """
         from uploader.tencent_uploader.main import (
             extract_tencent_posts, match_tencent_post, tencent_post_state,
         )
 
         title = clean_text(title, 300)
         post_id = clean_text(post_id, 300)
-        data = self._request(
-            "/post/post_list",
-            {"offset": 0, "pageSize": 50, "query": title},
-            CHANNELS_INTERACTION_API_BASE,
-        )
-        posts = extract_tencent_posts(data)
-        selected = next(
-            (item for item in posts if post_id and item.get("post_id") == post_id),
-            None,
-        )
-        if selected is None:
-            selected = match_tencent_post([data], title)
+        selected = None
+        for query in ((title, "") if title else ("",)):
+            data = self._request(
+                "/post/post_list",
+                {"offset": 0, "pageSize": 50, "query": query},
+                CHANNELS_INTERACTION_API_BASE,
+            )
+            posts = extract_tencent_posts(data)
+            selected = next(
+                (item for item in posts if post_id and item.get("post_id") == post_id),
+                None,
+            )
+            if selected is None:
+                selected = match_tencent_post([data], title)
+            if selected is not None:
+                break
         if selected is None:
             return {
                 "verified": False, "found": False, "state": "notfound",

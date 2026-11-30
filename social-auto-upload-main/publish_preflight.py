@@ -281,6 +281,43 @@ def check_compliance(job, extra: dict, platform_type: int) -> list[dict]:
     return issues
 
 
+def check_eligibility(item: dict, base: Path | None = None) -> list[dict]:
+    """参考该账号最近一次**发布自检**的结论。
+
+    只报警告、不阻塞：自检结论可能是几小时前的（平台权限刚恢复/刚被收回），
+    用它直接拦任务会把"其实能发"的排期卡死。但"上次自检说没权限 / 掉登录"
+    必须让操作者看见，否则又回到"发布全失败但没人知道为什么"。
+    """
+    try:
+        account_id = int(item.get("account_id") or 0)
+    except (TypeError, ValueError):
+        return []
+    if not account_id:
+        return []
+    try:
+        import publish_eligibility
+
+        state = publish_eligibility.state_for(account_id, base_dir=base)
+    except Exception:
+        return []
+    outcome = str(state.get("outcome") or "")
+    if not outcome:
+        return []
+    if outcome in ("ineligible", "login_required"):
+        return [_issue(
+            "publish_ineligible", WARNING,
+            f"发布自检未通过：{state.get('reason') or outcome}",
+            "账号页点「发布自检」确认；权限/实名问题需要先到平台处理",
+        )]
+    if outcome in ("risk", "network", "probe_failed", "unknown"):
+        return [_issue(
+            "publish_check_incomplete", WARNING,
+            f"发布自检没有给出明确结论（{outcome}）：{state.get('reason') or ''}"[:200],
+            "不影响本次任务，但建议稍后重跑自检再放量",
+        )]
+    return []
+
+
 def check_disk(base: Path | None = None) -> list[dict]:
     base = base or _base_dir()
     try:
@@ -342,6 +379,7 @@ def preflight_publish(job, item: dict, *, platform_type: int | None = None,
         ("proxy", lambda: check_proxy(cookie, base)),
         ("fingerprint", lambda: check_fingerprint(cookie, base)),
         ("compliance", lambda: check_compliance(job, extra, platform_type)),
+        ("eligibility", lambda: check_eligibility(item, base)),
         ("disk", lambda: check_disk(base)),
     )
     skipped = {str(name) for name in skip}

@@ -35,13 +35,24 @@ QUERY_TIMEOUT_SECONDS = 120
 
 
 def _cookie_path(item: dict) -> Path:
+    """定位账号凭据文件。
+
+    凭据在磁盘上是**加密的** ``<hash>.enc``，而数据库里记的是种子名
+    ``<hash>.json``。直接按名字拼路径会找不到文件——后果是发布后的回查
+    全部失败（作品永远停在"审核中"、``verified_at`` 为空），发布前的幂等预查
+    也会静默跳过。这里统一走 ``resolve_credential_path``，由它把种子名映射到
+    实际存在的凭据文件。
+    """
     name = str(item.get("cookie") or "").strip()
     if not name:
         raise ValueError("发布子任务缺少账号凭据，无法查询平台状态")
-    path = Path(BASE_DIR) / "cookiesFile" / name
-    if not path.is_file():
+    from utils.credential_crypto import resolve_credential_path
+
+    seed = Path(BASE_DIR) / "cookiesFile" / name
+    resolved = resolve_credential_path(seed)
+    if resolved is None:
         raise FileNotFoundError(f"账号凭据文件不存在：{name}")
-    return path
+    return Path(resolved)
 
 
 def _unsupported(post_id: str) -> dict:

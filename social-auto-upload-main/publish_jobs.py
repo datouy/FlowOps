@@ -12,6 +12,7 @@ from pathlib import Path
 from loguru import logger
 from conf import BASE_DIR
 import job_events
+import publish_links
 import publish_preflight
 import runtime_guard
 import verify_codes
@@ -433,6 +434,7 @@ def init_db():
             error_kind TEXT DEFAULT '',
             remote_id TEXT DEFAULT '',
             remote_status TEXT DEFAULT '',
+            publish_url TEXT DEFAULT '',
             verified_at DATETIME,
             verification TEXT DEFAULT '{}',
             remote_deleted_at DATETIME,
@@ -496,6 +498,7 @@ def init_db():
         ))
         _ensure_columns(c, 'publish_items', (
             ('remote_id', "TEXT DEFAULT ''"), ('remote_status', "TEXT DEFAULT ''"),
+            ('publish_url', "TEXT DEFAULT ''"),
             ('verified_at', "DATETIME"), ('verification', "TEXT DEFAULT '{}'"),
             ('remote_deleted_at', "DATETIME"),
             ('remote_delete_status', "TEXT DEFAULT ''"),
@@ -1177,6 +1180,7 @@ def _record_publish_result(item: dict, result: dict | None) -> None:
         else (_tracking_time(now + timedelta(hours=6)) if item_status == ITEM_SUCCESS else None)
     )
     remote_id = str(payload.get('post_id') or payload.get('remote_id') or '')[:200]
+    publish_url = publish_links.build_publish_url(platform_type, remote_id, payload)
     _update_item(
         int(item['id']),
         status=item_status,
@@ -1184,6 +1188,7 @@ def _record_publish_result(item: dict, result: dict | None) -> None:
         error_kind=error_kind,
         remote_id=remote_id,
         remote_status=state[:80],
+        publish_url=publish_url[:500],
         verified_at=_tracking_time(now) if item_status == ITEM_SUCCESS else None,
         verification=json_dumps(payload) if payload else '{}',
         publish_stage=stage,
@@ -1290,13 +1295,19 @@ def _record_tracking_result(item: dict, result: dict) -> None:
             next_check = _tracking_time(now + timedelta(minutes=min(delay, 360)))
 
     verification = json_dumps(payload) if payload else str(item.get('verification') or '{}')
+    remote_id = str(payload.get('post_id') or item.get('remote_id') or '')[:200]
+    publish_url = (
+        publish_links.build_publish_url(platform_type, remote_id, payload)
+        or str(item.get('publish_url') or '')
+    )
     _update_item(
         int(item['id']),
         status=item_status,
         error=error,
         error_kind=error_kind,
-        remote_id=str(payload.get('post_id') or item.get('remote_id') or '')[:200],
+        remote_id=remote_id,
         remote_status=state[:80],
+        publish_url=publish_url[:500],
         verified_at=(
             item.get('verified_at') or _tracking_time(now)
             if item_status == ITEM_SUCCESS else item.get('verified_at')
@@ -2371,6 +2382,19 @@ def _worker(worker_id):
             _q.task_done()
 
 
+def _owns_job(owner) -> bool:
+    """该任务租约是否属于**本进程**（任意 worker 线程）。
+
+    ``jobs.executor_id`` 里存的是 ``{EXECUTOR_ID}-{worker_id}``，而 ``EXECUTOR_ID``
+    是进程级标识。只比较相等会把"自己线程认领的任务"判成别人的，任务被认领后
+    立刻跳过、永不执行（发布点了没反应的根因）。
+    """
+    text = str(owner or "")
+    if not text:
+        return False
+    return text == EXECUTOR_ID or text.startswith(f"{EXECUTOR_ID}-")
+
+
 def _job_authorization_revoked(job_id: int) -> bool:
     """Read the authorization interlock from the task fact database."""
     with get_conn() as c:
@@ -2453,11 +2477,17 @@ def _run_job(job_id, token=None):
         return
 
     # P0-1 租约归属校验：只有持有者才能执行，防止重复队列项二次执行。
+    #
+    # 注意：worker 认领时写进 jobs.executor_id 的是 ``{EXECUTOR_ID}-{worker_id}``
+    # （带线程序号，见 ``_worker``），所以这里必须按"前缀属于本进程"来判断。
+    # 以前是 `owner != EXECUTOR_ID` 直接比较——两个值永远不相等，结果每个任务
+    # 被认领后立刻在这一行被跳过：不展开子任务、不开浏览器、状态卡在 running，
+    # 租约过期再被回收，循环往复。发布"点了没反应"就是这个原因。
     try:
         owner = str((job['executor_id'] if 'executor_id' in job.keys() else '') or '')
     except Exception:
         owner = ''
-    if owner and owner != EXECUTOR_ID:
+    if owner and not _owns_job(owner):
         logger.info("任务 {} 已被执行器 {} 持有，跳过", job_id, owner)
         return
     if not owner:
@@ -2937,7 +2967,7 @@ def _finalize_job(
         try:
             from notify_ops import notify
 
-            names = {1: '小红书', 2: '视频号', 3: '抖音', 4: '快手', 5: '微博', 6: '百家号'}
+            names = {1: '小红书', 2: '视频号', 3: '抖音', 4: '快手', 5: '微博', 6: '百家号', 7: '虎扑', 8: 'YouTube', 9: 'TikTok', 10: '支付宝生活号'}
             notify(
                 '发布失败' if status == 'failed' else '发布部分失败',
                 '平台：%s' % names.get(int(job['type']), job['type'])
@@ -3802,7 +3832,7 @@ def run_patrol_once():
             if not alive and (previous is None or previous['alive']):
                 try:
                     from notify_ops import notify
-                    names = {1: '小红书', 2: '视频号', 3: '抖音', 4: '快手', 5: '微博', 6: '百家号'}
+                    names = {1: '小红书', 2: '视频号', 3: '抖音', 4: '快手', 5: '微博', 6: '百家号', 7: '虎扑', 8: 'YouTube', 9: 'TikTok', 10: '支付宝生活号'}
                     notify('账号登录过期', '平台：%s' % names.get(row['type'], row['type']) + '\n账号：' + row['userName'] + '\n请重新扫码登录。', 'warning')
                 except Exception:
                     pass

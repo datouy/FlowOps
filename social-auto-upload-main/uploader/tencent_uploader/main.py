@@ -5,6 +5,7 @@ import asyncio
 import base64
 import inspect
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -152,8 +153,17 @@ def tencent_post_state(raw_status: str) -> str:
     return "unknown"
 
 
+def _title_key(text: str) -> str:
+    """标题归一化：去掉空格、连字符、标点后再比较。
+
+    视频号会把短标题里的分隔符吃掉（"测试发布-可删除-1130" → "测试发布可删除1130"），
+    按原样比较永远匹配不上，于是"已经发成功"被误判成 notfound，重试后重复发布。
+    """
+    return re.sub(r"[\s\-_·,，。.、:：;；!！?？|/\\()（）\[\]【】\"'“”‘’]+", "", str(text or "")).lower()
+
+
 def match_tencent_post(payloads: list, title: str) -> dict | None:
-    wanted = " ".join(str(title or "").replace("#", " ").split()).lower()
+    wanted = _title_key(title)
     if not wanted:
         return None
     candidates = []
@@ -162,7 +172,9 @@ def match_tencent_post(payloads: list, title: str) -> dict | None:
     exact = []
     partial = []
     for item in candidates:
-        normalized = " ".join(str(item.get("title") or "").replace("#", " ").split()).lower()
+        normalized = _title_key(item.get("title") or "")
+        if not normalized:
+            continue
         if normalized == wanted:
             exact.append(item)
         elif wanted in normalized or normalized in wanted:
@@ -186,12 +198,24 @@ def _msg(emoji: str, text: str) -> str:
 def _resolve_account_file(account_file: str | Path) -> str:
     path = Path(account_file).expanduser()
     if path.is_absolute():
-        return str(path)
+        resolved = path
+    elif len(path.parts) == 1:
+        resolved = (Path(BASE_DIR) / "cookies" / "tencent_uploader" / path).resolve()
+    else:
+        resolved = path.resolve()
+    # 账号库里记的是种子名（<hash>.json），磁盘上实际是加密的 <hash>.enc。
+    # 只按名字判存在会让发布直接报"cookie文件不存在"——统一解析到真实文件，
+    # 下游 open_persistent_account_context / cookie_auth 认识这种加密凭据。
+    if not resolved.exists():
+        try:
+            from utils.credential_crypto import resolve_credential_path
 
-    if len(path.parts) == 1:
-        return str((Path(BASE_DIR) / "cookies" / "tencent_uploader" / path).resolve())
-
-    return str(path.resolve())
+            actual = resolve_credential_path(resolved)
+            if actual is not None:
+                return str(actual)
+        except Exception:
+            pass
+    return str(resolved)
 
 
 def _fingerprint_for_account(account_file: str | Path) -> dict:
@@ -1406,7 +1430,10 @@ class TencentBaseUploader(BaseVideoUploader):
         # The official list page usually emits the API response itself. If the
         # micro-frontend changed its polling shape, repeat the same authenticated
         # call from the page context while retaining its cookies and headers.
-        for _ in range(3):
+        #
+        # 注意 query 参数：列表接口的模糊搜索**并不可靠**（实测带连字符的标题
+        # 会被过滤成空列表），所以前两次带标题查，后两次不带 query 拉第一页本地匹配。
+        for query in (str(title), str(title), "", ""):
             try:
                 payload = await page.evaluate(
                     """async ({url, title}) => {
@@ -1419,7 +1446,7 @@ class TencentBaseUploader(BaseVideoUploader):
                         if (!response.ok) return {error: `HTTP ${response.status}`, text};
                         try { return JSON.parse(text); } catch (_) { return {text}; }
                     }""",
-                    {"url": TENCENT_POST_LIST_API, "title": str(title)},
+                    {"url": TENCENT_POST_LIST_API, "title": str(query)},
                 )
             except Exception:
                 payload = None
@@ -1436,9 +1463,20 @@ class TencentBaseUploader(BaseVideoUploader):
                         "verification": "post-list-api",
                     }
             await asyncio.sleep(3)
-        raise RuntimeError(
-            "视频号表单已提交，但作品列表回查不到该内容，未标记发布成功；请到作品管理核验"
+
+        # 已经确认离开编辑页（表单已提交），只是列表暂时读不到 —— **绝不抛异常**：
+        # 上层会把异常当 transient 重试，结果同一素材被发两遍（线上已发生过：
+        # 12:02 和 12:03 各发了一条）。这里返回"已提交、待核验"，由跟踪器低频回查。
+        tencent_logger.warning(
+            _msg("⏳", "视频号表单已提交，但列表暂未回读到；标记为已提交待核验，不重复发布")
         )
+        return {
+            "verified": False,
+            "state": "submitted",
+            "remote_status": "submitted",
+            "post_id": "",
+            "verification": "post-list-pending",
+        }
 
     async def submit_publish(self, page: Page) -> dict:
         is_draft = getattr(self, "is_draft", False)

@@ -29,7 +29,7 @@ from db_utils import connect, record_schema_version
 DB = Path(BASE_DIR / 'db' / 'publish_jobs.db')
 MAIN_DB = Path(BASE_DIR / 'db' / 'database.db')
 COOKIE_DIR = Path(BASE_DIR / 'cookiesFile')
-PLATFORM_NAMES = {1: '小红书', 2: '视频号', 3: '抖音', 4: '快手', 5: '微博', 6: '百家号'}
+PLATFORM_NAMES = {1: '小红书', 2: '视频号', 3: '抖音', 4: '快手', 5: '微博', 6: '百家号', 7: '虎扑', 8: 'YouTube', 9: 'TikTok', 10: '支付宝生活号'}
 
 _lock = threading.Lock()
 _STATS_SUMMARY_CACHE = {}

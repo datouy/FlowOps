@@ -379,3 +379,88 @@ def post_article_baijiahao(title, tags, account_file, desc=""):
             "desc": desc or "",
         })
     return results
+
+
+# ==================== 扩展平台发布（虎扑 / YouTube / TikTok / 支付宝生活号） ====================
+# 这四个适配器本来就躺在 uploader/ 下（utils.credential_crypto.materialize_storage_state
+# 的注释里也点名了 alipay / tk / youtube / hupu），只是一直没接进 platform_registry，
+# 于是前端选项里看不到、发布也发不出去。它们共同点：
+#   * 只吃「一个视频文件 + 一条账号凭据」，没有定时/草稿/图文/长文语义；
+#   * 没有发布后回查，只能返回"已提交，未验证"（由 publish_jobs 的状态机兜住）。
+# 所以这里用同一个循环 + 同一个结果口径，避免再写四份几乎一样的函数。
+
+#: 平台 → (模块, 类名)。构造函数参数各家不同，见 _build_simple_uploader。
+SIMPLE_VIDEO_UPLOADERS = {
+    7: ("uploader.hupu_uploader.main", "HuPuVideo"),
+    8: ("uploader.youtube_uploader.main", "YouTubeVideo"),
+    9: ("uploader.tk_uploader.main", "TiktokVideo"),
+    10: ("uploader.alipay_uploader.main", "AlipayVideo"),
+}
+
+
+def _build_simple_uploader(platform, title, file_path, tags, cookie, desc, thumbnail_path):
+    """按平台构造 uploader 实例（各家的参数名不统一，这里集中适配一次）。"""
+    import importlib
+
+    platform = int(platform)
+    if platform not in SIMPLE_VIDEO_UPLOADERS:
+        raise ValueError(f"unsupported simplified platform: {platform}")
+    module_path, class_name = SIMPLE_VIDEO_UPLOADERS[platform]
+    uploader_cls = getattr(importlib.import_module(module_path), class_name)
+    if platform == 8:  # YouTube：描述参数叫 description
+        return uploader_cls(
+            title, str(file_path), tags, str(cookie),
+            description=desc or "", thumbnail_path=thumbnail_path or None,
+        )
+    if platform == 9:  # TikTok：位置参数是 publish_date
+        return uploader_cls(title, str(file_path), tags, 0, str(cookie))
+    return uploader_cls(
+        title, str(file_path), tags, str(cookie),
+        desc=desc or "", thumbnail_path=thumbnail_path or None,
+    )
+
+
+def post_video_simple(platform, title, files, tags, account_file,
+                      desc="", thumbnail_path=""):
+    """虎扑 / YouTube / TikTok / 支付宝生活号 的统一发布入口。
+
+    ``files`` 与 ``account_file`` 都可能是多份（批量任务展开后一般是单份），
+    这里保持和微博/百家号一致的"逐文件 × 逐账号"循环。
+    """
+    if int(platform) not in SIMPLE_VIDEO_UPLOADERS:
+        raise ValueError(f"unsupported simplified platform: {platform}")
+    cookies = [Path(BASE_DIR / "cookiesFile" / file) for file in account_file]
+    paths = [Path(BASE_DIR / "videoFile" / file) for file in files]
+    results = []
+    for file in paths:
+        for cookie in cookies:
+            logger.info(
+                "发布素材 platform={} file={} title={} account={}",
+                platform, file.name, title, cookie.name,
+            )
+            app = _build_simple_uploader(
+                platform, title, file, tags, cookie, desc, thumbnail_path,
+            )
+            asyncio.run(app.main(), debug=False)
+            results.append(_unverified_result())
+    return results
+
+
+def post_video_hupu(title, files, tags, account_file, publish_date=0, thumbnail_path="", desc=""):
+    return post_video_simple(7, title, files, tags, account_file,
+                             desc=desc, thumbnail_path=thumbnail_path)
+
+
+def post_video_youtube(title, files, tags, account_file, publish_date=0, thumbnail_path="", desc=""):
+    return post_video_simple(8, title, files, tags, account_file,
+                             desc=desc, thumbnail_path=thumbnail_path)
+
+
+def post_video_tiktok(title, files, tags, account_file, publish_date=0, thumbnail_path="", desc=""):
+    return post_video_simple(9, title, files, tags, account_file,
+                             desc=desc, thumbnail_path=thumbnail_path)
+
+
+def post_video_alipay(title, files, tags, account_file, publish_date=0, thumbnail_path="", desc=""):
+    return post_video_simple(10, title, files, tags, account_file,
+                             desc=desc, thumbnail_path=thumbnail_path)

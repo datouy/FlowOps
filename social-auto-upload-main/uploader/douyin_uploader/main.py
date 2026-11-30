@@ -1608,6 +1608,103 @@ class DouYinVideo(DouYinBaseUploader):
         douyin_logger.warning(_msg("😵", "视频上传摔了一跤，小人马上重新上传"))
         await page.locator('div.progress-div [class^="upload-btn-input"]').set_input_files(self.file_path)
 
+    async def _dismiss_publish_dialogs(self, page) -> None:
+        """关掉挡在发布按钮上的说明气泡（如「视频预览功能 / 我知道了」）。
+
+        抖音发布页会在右上角弹这类说明浮层；它不改 DOM 结构，但会吃掉按钮的
+        点击。点发布前先清一遍，少一个"点了没反应"的来源。
+        """
+        for label in ("我知道了", "知道了", "下次再说", "关闭"):
+            try:
+                button = page.get_by_role("button", name=label, exact=True)
+                if not await button.count():
+                    continue
+                first = button.first
+                if await first.is_visible():
+                    await first.click(timeout=3000)
+                    await asyncio.sleep(0.2)
+            except Exception:
+                continue
+
+    async def _find_publish_button(self, page):
+        """定位页面底部那个「发布」主按钮。
+
+        适配包里的 ``button:has-text("发布")`` 太宽：左侧导航「作品发布」也会命中，
+        而它排在 DOM 更前面——``.first`` 取到的正是导航项，点了只会滚回顶部。
+        这里改成 role=button + 文本精确等于「发布」，取**最后一个可见的**。
+        """
+        candidates = page.get_by_role("button", name="发布", exact=True)
+        count = await candidates.count()
+        chosen = None
+        for index in range(count):
+            item = candidates.nth(index)
+            try:
+                if not await item.is_visible():
+                    continue
+                box = await item.bounding_box()
+                if not box or float(box.get("height") or 0) < 20:
+                    continue
+                chosen = item
+            except Exception:
+                continue
+        return chosen
+
+    async def _submit_publish(self, page) -> bool:
+        """点发布并确认离开编辑页；返回是否确认提交。
+
+        这里修的是"发布点了没反应"的三个真实原因：
+          1. ``click(force=True)`` 会跳过可操作性检查（含滚动到可视区域），
+             而发布按钮在长表单最底部、视口外，于是点击坐标落在视口外 = 没点；
+          2. 选择器 ``button:has-text("发布")`` 先命中左侧导航「作品发布」；
+          3. 右上角「视频预览功能」气泡挡点击。
+        处理顺序：清气泡 → 精确取底部按钮 → 滚到可见 → 普通 click
+        （失败降级 force / JS click）→ 等跳转或成功提示（15s，原来 3s 太短）。
+        """
+        await self._dismiss_publish_dialogs(page)
+        try:
+            await self.handle_auto_video_cover(page)
+        except Exception:
+            pass
+        button = await self._find_publish_button(page)
+        if button is None:
+            douyin_logger.warning(_msg("🧭", "没找到底部「发布」按钮，可能页面还没加载完"))
+            return False
+        try:
+            await button.scroll_into_view_if_needed(timeout=5000)
+        except Exception:
+            pass
+        await asyncio.sleep(0.3)
+
+        clicked = False
+        try:
+            await button.click(timeout=8000)
+            clicked = True
+        except Exception as exc:
+            douyin_logger.warning(_msg("😵", f"普通点击失败({exc})，改用强制点击"))
+            try:
+                await button.click(force=True, timeout=5000)
+                clicked = True
+            except Exception:
+                try:
+                    await button.evaluate("node => node.click()")
+                    clicked = True
+                except Exception:
+                    clicked = False
+        if not clicked:
+            return False
+
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if "content/manage" in page.url:
+                return True
+            try:
+                if await page.get_by_text("发布成功", exact=False).first.is_visible():
+                    return True
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        return "content/manage" in page.url
+
     async def handle_auto_video_cover(self, page):
         if await page.get_by_text("请设置封面后再发布").first.is_visible():
             douyin_logger.info(_msg("🧍", "发布前还得先把封面弄好"))
@@ -2174,40 +2271,22 @@ class DouYinVideo(DouYinBaseUploader):
                     sms_request_id = None
                     sms_get_code_clicked = False
 
-                # ── 正常发布流程（优先走适配包，改版只改 yaml）──
-                try:
-                    import selector_adapters as _ad
-                    _hit = None
-                    for _cand in _ad.publish_candidates("douyin", "publish_button"):
-                        try:
-                            _sel = str((_cand or {}).get("selector") or "")
-                            if not _sel:
-                                continue
-                            _loc = page.locator(_sel).first
-                            if await _loc.count() and await _loc.is_visible():
-                                _hit = _loc
-                                break
-                        except Exception:
-                            continue
-                    if _hit is not None:
-                        await _hit.click(force=True)
-                    else:
-                        publish_button = page.get_by_role("button", name="发布", exact=True)
-                        if await publish_button.count():
-                            await publish_button.click(force=True)
-                except Exception:
-                    publish_button = page.get_by_role("button", name="发布", exact=True)
-                    if await publish_button.count():
-                        await publish_button.click(force=True)
-                await page.wait_for_url(
-                    "https://creator.douyin.com/creator-micro/content/manage**",
-                    timeout=3000,
-                )
-                confirmed = True
-                break
-            except Exception:
-                await self.handle_auto_video_cover(page)
+                # ── 正常发布流程（选择器/滚动/弹窗都收敛到 _submit_publish）──
+                if await self._submit_publish(page):
+                    confirmed = True
+                    break
                 douyin_logger.info(_msg("🏃", "小人正在冲刺发布视频"))
+                if self.debug:
+                    await page.screenshot(full_page=True)
+                await asyncio.sleep(0.5)
+            except Exception as exc:
+                # 以前这里把所有异常吞掉，只剩"冲刺发布"刷屏，排障时完全看不出
+                # 是选择器没命中、弹窗挡住还是表单校验。至少把原因打出来。
+                douyin_logger.warning(_msg("😵", f"本轮发布没走通，稍后重试：{exc}"))
+                try:
+                    await self.handle_auto_video_cover(page)
+                except Exception:
+                    pass
                 if self.debug:
                     await page.screenshot(full_page=True)
                 await asyncio.sleep(0.5)
