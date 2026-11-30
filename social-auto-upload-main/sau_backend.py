@@ -21,6 +21,7 @@ from flask import Flask, request, jsonify, Response, send_from_directory, g
 from werkzeug.exceptions import NotFound
 from werkzeug.utils import secure_filename
 from publish_jobs import enqueue_job, start_patrol, run_patrol_once, latest_account_status
+import publish_links
 import verify_codes
 from conf import BASE_DIR
 from db_utils import connect as db_connect
@@ -65,6 +66,7 @@ from myUtils.login import (get_tencent_cookie, douyin_cookie_gen, get_ks_cookie,
 # 平台发布统一走 myUtils.platform_registry，避免这里重复维护平台清单。
 from myUtils.platform_registry import (
     PLATFORM_META,
+    PLATFORM_NAMES,
     article_platforms,
     platform_name,
     supports_article,
@@ -521,7 +523,9 @@ def tencent_shop_auth_start():
 # "登录账号选择"：先用平台定位到 type，再列出该平台已有账号，让前端在
 # 「新建账号 / 覆盖已有账号」之间选。key 只认 PLATFORM_LOGIN_TARGETS 里的三个，
 # 中文名与 type 都归一化到这里，避免前端出现 channels / tencent 两套 key。
-PLATFORM_LABELS = {"douyin": "抖音", "xiaohongshu": "小红书", "tencent": "视频号"}
+PLATFORM_LABELS = {
+    key: str(meta.get("label") or key) for key, meta in PLATFORM_LOGIN_TARGETS.items()
+}
 
 
 def _resolve_login_platform(value) -> str | None:
@@ -612,9 +616,12 @@ def interactive_login_start():
         data.get('platform') or 'douyin'
     ).strip().lower()
     if platform not in PLATFORM_LOGIN_TARGETS:
+        supported = " / ".join(
+            str(meta.get("label") or key) for key, meta in PLATFORM_LOGIN_TARGETS.items()
+        )
         return jsonify({
             "code": 400,
-            "msg": "该平台暂不支持官方登录窗口（目前支持 抖音 / 小红书 / 视频号）",
+            "msg": f"该平台暂不支持官方登录窗口（目前支持 {supported}）",
             "data": None,
         }), 400
     # 登录会创建/覆盖账号，属于账号管理操作。
@@ -1032,9 +1039,18 @@ def _dm_account_states() -> dict[str, dict]:
 
 def _apply_account_capabilities(accounts: list[dict]) -> list[dict]:
     dm_states = _dm_account_states()
+    try:
+        import publish_eligibility
+
+        publish_checks = publish_eligibility.latest_by_account(BASE_DIR)
+    except Exception as exc:
+        logger.debug("读取发布自检结果失败（按未自检处理）: {}", exc)
+        publish_checks = {}
     for item in accounts:
+        key = str(item.get("id"))
+        item["publishCheck"] = publish_checks.get(key) or {}
         item["capabilities"] = build_account_capabilities(
-            item, dm_states.get(str(item.get("id")))
+            item, dm_states.get(key), item["publishCheck"],
         )
     return accounts
 
@@ -1506,6 +1522,71 @@ def api_v2_keeper_status():
     from publish_jobs import keeper_status
 
     return jsonify({"code": 200, "msg": None, "data": keeper_status()}), 200
+
+
+@app.route('/api/v2/publish-checks', methods=['GET'])
+def api_v2_publish_checks():
+    """全部账号的最新发布自检结论（账号列表一次拉全，避免 N+1）。"""
+    import publish_eligibility
+
+    return jsonify({
+        "code": 200,
+        "msg": None,
+        "data": {
+            "checks": publish_eligibility.latest_by_account(BASE_DIR),
+            "supportedPlatforms": list(publish_eligibility.supported_platforms()),
+        },
+    }), 200
+
+
+@app.route('/api/v2/accounts/<int:account_id>/publish-check', methods=['GET', 'POST'])
+async def api_v2_account_publish_check(account_id: int):
+    """发布自检：这个账号现在到底能不能发。
+
+    GET  读最近一次结论与历史；
+    POST 现场跑一次（用该账号自己的持久 profile 打开发布页，只读判断）。
+    """
+    item = get_store(BASE_DIR).get(account_id)
+    if item is None:
+        return jsonify({"code": 404, "msg": "账号不存在", "data": None}), 404
+    if not access_scope.account_in_scope(
+        account_id=account_id,
+        account_name=str(item.get("name") or ""),
+        cookie_file=str((item.get("cookie") or {}).get("name") or ""),
+    ):
+        return access_scope.forbidden("无权访问该账号")
+    import publish_eligibility
+
+    if request.method == 'GET':
+        data = publish_eligibility.state_for(account_id, base_dir=BASE_DIR)
+        data.update({
+            "accountId": account_id,
+            "accountName": item.get("name") or "",
+            "platform": item["platform"]["type"],
+            "platformLabel": item["platform"]["label"],
+            "supported": publish_eligibility.target_for(item["platform"]["type"]) is not None,
+            "history": publish_eligibility.rows(account_id, 10, base_dir=BASE_DIR),
+        })
+        return jsonify({"code": 200, "msg": None, "data": data}), 200
+
+    denied = access_scope.require_permission(
+        runtime_config.PERM_ACCOUNT, "当前身份没有账号管理权限",
+    )
+    if denied is not None:
+        return denied
+    if account_safety.is_paused(item):
+        return jsonify({
+            "code": 200, "msg": "该账号自动动作已暂停，未打开发布页",
+            "data": {"skipped": True, "reason": item["automation"]["reason"]},
+        }), 200
+    try:
+        data = await asyncio.to_thread(
+            publish_eligibility.run_publish_check, account_id, base_dir=BASE_DIR,
+        )
+    except Exception as exc:
+        logger.exception("发布自检失败: {}", account_id)
+        return jsonify({"code": 500, "msg": f"发布自检失败：{exc}", "data": None}), 500
+    return jsonify({"code": 200, "msg": None, "data": data}), 200
 
 
 @app.route('/api/v2/accounts/<int:account_id>/environment', methods=['GET', 'PUT'])
@@ -2457,10 +2538,9 @@ def delete_account():
 
         # 隐藏该账号在私信中心的会话（聊天记录保留在本地，不再展示）
         try:
-            _platform_name = {
-                1: "小红书", 2: "视频号", 3: "抖音",
-                4: "快手", 5: "微博", 6: "百家号",
-            }.get(record.get("type") if isinstance(record, dict) else None, "")
+            _platform_name = PLATFORM_NAMES.get(
+                record.get("type") if isinstance(record, dict) else None, ""
+            )
             _account_name = record.get("userName") if isinstance(record, dict) else None
             if _account_name:
                 with dm_ops.get_conn() as dm_conn:
@@ -2543,8 +2623,7 @@ def _verify_request_payload(item):
             conn.close()
             if row:
                 data['account_name'] = row['userName']
-                names = {1: '小红书', 2: '视频号', 3: '抖音', 4: '快手', 5: '微博', 6: '百家号'}
-                data['platform'] = names.get(row['type'], data.get('platform') or '')
+                data['platform'] = PLATFORM_NAMES.get(row['type'], data.get('platform') or '')
         except Exception:
             pass
     return data
@@ -2769,15 +2848,30 @@ def _scoped_publish_items(job_id: int) -> list[dict]:
 
 @app.route('/publish/jobs/<int:job_id>/items', methods=['GET'])
 def publish_job_items(job_id: int):
-    """子任务明细 + 进度（前端"发布记录"展开行用）。"""
+    """子任务明细 + 进度（前端"发布记录"展开行用）。
+
+    每条子任务带上 ``publishUrl``：老数据没有这一列时，按平台 + 作品 id
+    现算一次，运营展开就能点进平台核对（蚁小二同款"作品链接回填"）。
+    """
     denied = _guard_publish_job(job_id)
     if denied is not None:
         return denied
+    items = _scoped_publish_items(job_id)
+    for item in items:
+        if not item.get('publish_url'):
+            try:
+                payload = publish_jobs.json_loads(item.get('verification') or '{}')
+            except Exception:
+                payload = {}
+            item['publish_url'] = publish_links.build_publish_url(
+                item.get('type'), item.get('remote_id'), payload,
+            )
+        item['publishUrl'] = item.get('publish_url') or ''
     return jsonify({
         'code': 200,
         'data': {
             'progress': publish_jobs.job_progress(job_id),
-            'items': _scoped_publish_items(job_id),
+            'items': items,
         },
         'msg': None,
     }), 200
