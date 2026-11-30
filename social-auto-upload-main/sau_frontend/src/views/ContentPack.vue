@@ -219,7 +219,7 @@ function publishItem(item) {
 
 // P1-1 多平台 composer：内容一等对象 → 变体 → 一次提交产 N 个 job
 const submitting = ref(false)
-const PLAT_KEY = { '抖音': 'douyin', '小红书': 'xiaohongshu', '视频号': 'channels', '快手': 'kuaishou', '微博': 'weibo', '百家号': 'baijiahao' }
+const PLAT_KEY = { '抖音': 'douyin', '小红书': 'xiaohongshu', '视频号': 'channels', '快手': 'kuaishou', '微博': 'weibo', '百家号': 'baijiahao', '虎扑': 'hupu', 'YouTube': 'youtube', 'TikTok': 'tiktok', '支付宝生活号': 'alipay' }
 async function submitAll() {
   if (!items.value.length) return
   submitting.value = true

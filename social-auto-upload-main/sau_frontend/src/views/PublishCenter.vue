@@ -701,7 +701,11 @@ const platforms = [
   { key: 2, name: '视频号' },
   { key: 1, name: '小红书' },
   { key: 5, name: '微博' },
-  { key: 6, name: '百家号' }
+  { key: 6, name: '百家号' },
+  { key: 7, name: '虎扑' },
+  { key: 8, name: 'YouTube' },
+  { key: 9, name: 'TikTok' },
+  { key: 10, name: '支付宝生活号' }
 ]
 
 // 支持图文发布的平台（必须与后端 myUtils/platform_registry.py 保持一致）
@@ -727,7 +731,11 @@ const PLATFORM_TITLE_MAX = {
   3: 55, // 抖音
   4: 30, // 快手
   5: 30, // 微博
-  6: 30  // 百家号
+  6: 30, // 百家号
+  7: 40, // 虎扑
+  8: 100, // YouTube
+  9: 100, // TikTok
+  10: 30 // 支付宝生活号
 }
 
 const defaultTabInit = {
@@ -785,7 +793,7 @@ const availableAccounts = computed(() => {
 // 账号选择弹窗：平台筛选与批量选择
 const dialogPlatformFilter = ref('全部')
 const dialogPlatformOptions = computed(() => {
-  const order = ['抖音', '快手', '视频号', '小红书', '微博', '百家号']
+  const order = ['抖音', '快手', '视频号', '小红书', '微博', '百家号', '虎扑', 'YouTube', 'TikTok', '支付宝生活号']
   const present = [...new Set(accountStore.accounts.map(acc => acc.platform))]
   return order.filter(p => present.includes(p)).concat(present.filter(p => !order.includes(p)))
 })

@@ -100,7 +100,7 @@ import { http } from '@/utils/request'
 import { waitForTask } from '@/api/task'
 
 const router = useRouter()
-const platforms = ['小红书', '抖音', '视频号', '快手', '微博', '百家号']
+const platforms = ['小红书', '抖音', '视频号', '快手', '微博', '百家号', '虎扑', 'YouTube', 'TikTok', '支付宝生活号']
 const industries = ['通用', '餐饮美食', '美妆个护', '教育培训', '健身运动', '本地生活', '电商零售', '房产家居', '旅行社', '其他']
 const status = ref({ configured: false, model: '', base_url: '' })
 const loading = ref(false)

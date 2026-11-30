@@ -76,7 +76,7 @@ const post = ref(null)
 const loading = ref(false)
 const submitting = ref(false)
 const reviewNote = ref('')
-const names = { 1: '小红书', 2: '视频号', 3: '抖音', 4: '快手', 5: '微博', 6: '百家号' }
+const names = { 1: '小红书', 2: '视频号', 3: '抖音', 4: '快手', 5: '微博', 6: '百家号', 7: '虎扑', 8: 'YouTube', 9: 'TikTok', 10: '支付宝生活号' }
 
 const selectedExtra = computed(() => parseJson(selected.value?.extra, {}))
 const selectedFiles = computed(() => parseJson(selected.value?.file_list, []))
@@ -88,7 +88,7 @@ function parseJson(value, fallback) {
   try { return JSON.parse(value || '') } catch { return fallback }
 }
 function platformName(type) { return names[Number(type)] || '平台' }
-function platformLabel(value) { return ({ douyin: '抖音', xiaohongshu: '小红书', channels: '视频号', tencent: '视频号', kuaishou: '快手', weibo: '微博', baijiahao: '百家号' })[String(value || '').toLowerCase()] || value }
+function platformLabel(value) { return ({ douyin: '抖音', xiaohongshu: '小红书', channels: '视频号', tencent: '视频号', kuaishou: '快手', weibo: '微博', baijiahao: '百家号', hupu: '虎扑', youtube: 'YouTube', tiktok: 'TikTok', alipay: '支付宝生活号' })[String(value || '').toLowerCase()] || value }
 function statusText(value) { return ({ pending_review: '待审核', pending: '已通过', rejected: '已驳回', running: '发布中', success: '已完成', failed: '失败' })[value] || value }
 function shortDate(value) { return String(value || '').replace('T', ' ').slice(5, 16) }
 function fileName(path) { return String(path || '').replace(/\\/g, '/').split('/').pop() }

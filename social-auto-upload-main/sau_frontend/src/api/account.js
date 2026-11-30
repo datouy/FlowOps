@@ -78,6 +78,22 @@ export const accountApi = {
     return http.get('/api/v2/keeper/status')
   },
 
+  // ---- 发布自检（这个账号现在到底能不能发）----
+  // 后端用该账号自己的持久 profile 打开发布页，只读判断：ready /
+  // ineligible（没权限/没实名）/ login_required / risk / network / unknown。
+  checkPublishEligibility(id) {
+    return http.post(`/api/v2/accounts/${id}/publish-check`)
+  },
+
+  getPublishEligibility(id) {
+    return http.get(`/api/v2/accounts/${id}/publish-check`)
+  },
+
+  // 全部账号的最新自检结论（一次拿全）
+  getPublishChecks() {
+    return http.get('/api/v2/publish-checks')
+  },
+
   // 批量健康检查（逐个校验并回写状态，返回汇总）
   checkAllAccounts() {
     return http.post('/api/v2/accounts/check-all')

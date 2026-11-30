@@ -435,6 +435,18 @@
                   <template #default="it">{{ postStateText(it.row.remote_status) }}</template>
                 </el-table-column>
                 <el-table-column prop="remote_id" label="作品 ID" width="150" show-overflow-tooltip />
+                <el-table-column label="作品链接" width="96">
+                  <template #default="it">
+                    <a
+                      v-if="it.row.publishUrl"
+                      class="publish-link"
+                      :href="it.row.publishUrl"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >打开作品</a>
+                    <span v-else class="muted-action">—</span>
+                  </template>
+                </el-table-column>
                 <el-table-column label="作品操作" width="176" fixed="right">
                   <template #default="it">
                     <template v-if="it.row.remote_id && it.row.status === 'success' && canManageWorks(s.row)">
@@ -664,8 +676,8 @@ async function loadFunnel() {
   }
 }
 
-const platformNames = {1:'小红书',2:'视频号',3:'抖音',4:'快手',5:'微博',6:'百家号'}
-const platformTags = {1:'info',2:'warning',3:'danger',4:'success',5:'danger',6:'primary'}
+const platformNames = {1:'小红书',2:'视频号',3:'抖音',4:'快手',5:'微博',6:'百家号',7:'虎扑',8:'YouTube',9:'TikTok',10:'支付宝生活号'}
+const platformTags = {1:'info',2:'warning',3:'danger',4:'success',5:'danger',6:'primary',7:'warning',8:'danger',9:'info',10:'success'}
 const platformName = t => platformNames[t] || ('类型' + t)
 const platformTag = t => platformTags[t] || 'info'
 const records = computed(() => summary.value.records || [])
@@ -1224,6 +1236,8 @@ onUnmounted(stopBackgroundPolling)
 .job-items-hint { font-size: 12px; color: #909399; margin-bottom: 6px; }
 .delete-error { color: #f56c6c; font-size: 11px; line-height: 1.4; margin-top: 4px; }
 .muted-action { color: #c0c4cc; }
+.publish-link { color: #409eff; text-decoration: none; }
+.publish-link:hover { text-decoration: underline; }
 .replace-source { color: #606266; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .panel-row { margin-bottom: 16px; }
 .growth-up { color: #67c23a; font-weight: 600; }

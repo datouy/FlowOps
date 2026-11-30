@@ -11,6 +11,8 @@ export const useAccountStore = defineStore('account', () => {
     running: false,
     activeWindow: [8, 23],
     warnDays: 30,
+    // 每平台"多久触达一次 / 窗口最长多久"，由后端 /api/v2/keeper/status 下发
+    platformKeepalive: [],
     lastRound: { at: '', results: [] }
   })
   // 会话保活摘要的默认值（未触达过的账号就是这套空值）
@@ -25,6 +27,14 @@ export const useAccountStore = defineStore('account', () => {
     renewed30d: 0,
     deviceRefreshed30d: 0
   })
+  // 发布自检的默认值（没自检过的账号就是这套空值）
+  const emptyPublishCheck = () => ({
+    outcome: '',
+    canPublish: null,
+    reason: '',
+    checkedAt: '',
+    blocked: false
+  })
   let accountsLoadedAt = 0
   let accountsPromise = null
   const ACCOUNT_CACHE_TTL_MS = 5000
@@ -36,7 +46,11 @@ export const useAccountStore = defineStore('account', () => {
     3: '抖音',
     4: '快手',
     5: '微博',
-    6: '百家号'
+    6: '百家号',
+    7: '虎扑',
+    8: 'YouTube',
+    9: 'TikTok',
+    10: '支付宝生活号'
   }
   
   // 设置账号列表
@@ -57,6 +71,7 @@ export const useAccountStore = defineStore('account', () => {
         identityBound: false,
         sessionGroup: '',
         session: emptySession(),
+        publishCheck: emptyPublishCheck(),
         automation: { configured: false, paused: false, pauseUntil: '', reason: '', updatedAt: '' }
       }
     })
@@ -73,7 +88,8 @@ export const useAccountStore = defineStore('account', () => {
     row.id, row.name, row.status, row.platform, row.lastCheckAt, row.failReason,
     row.errorKind, row.failStreak, row.identity, row.identityBound, row.sessionGroup,
     row.capabilities, row.automation, row.cookie?.size, row.cookie?.updatedAt,
-    row.session?.daysLeft, row.session?.lastOutcome, row.session?.lastTouchedAt
+    row.session?.daysLeft, row.session?.lastOutcome, row.session?.lastTouchedAt,
+    row.publishCheck?.outcome, row.publishCheck?.checkedAt
   ])
 
   const setDetailedAccounts = (detailed) => {
@@ -97,6 +113,7 @@ export const useAccountStore = defineStore('account', () => {
         cookie: item.cookie || {},
         environment: item.environment || {},
         capabilities: item.capabilities || null,
+        publishCheck: item.publishCheck ? { ...emptyPublishCheck(), ...item.publishCheck } : emptyPublishCheck(),
         automation: item.automation || { configured: false, paused: false, pauseUntil: '', reason: '', updatedAt: '' }
       }
       const old = previous.get(row.id)
@@ -144,6 +161,7 @@ export const useAccountStore = defineStore('account', () => {
       running: Boolean(data.running),
       activeWindow: Array.isArray(data.activeWindow) ? data.activeWindow : [8, 23],
       warnDays: Number(data.warnDays || 30),
+      platformKeepalive: Array.isArray(data.platformKeepalive) ? data.platformKeepalive : [],
       lastRound: data.lastRound || { at: '', results: [] }
     }
     const byId = new Map(
@@ -185,6 +203,46 @@ export const useAccountStore = defineStore('account', () => {
       return applySessions(response?.data || {})
     } catch (error) {
       console.warn('加载会话保活状态失败（账号列表继续可用）:', error)
+      return accounts.value
+    }
+  }
+
+  // 把一次发布自检的结论合并进账号行（后端已落库，这里只更新视图）
+  const applyPublishCheck = (accountId, check) => {
+    if (!accountId || !check) return accounts.value
+    let changed = false
+    const merged = accounts.value.map(row => {
+      if (Number(row.id) !== Number(accountId)) return row
+      changed = true
+      return {
+        ...row,
+        publishCheck: { ...emptyPublishCheck(), ...check },
+        capabilities: row.capabilities
+          ? { ...row.capabilities, publish: row.capabilities.publish }
+          : row.capabilities
+      }
+    })
+    if (changed) accounts.value = merged
+    return accounts.value
+  }
+
+  // 一次拉全部账号的最新自检结论（避免逐账号 N+1）
+  const loadPublishChecks = async () => {
+    try {
+      const response = await accountApi.getPublishChecks()
+      const checks = response?.data?.checks || {}
+      if (!Object.keys(checks).length) return accounts.value
+      const merged = accounts.value.map(row => {
+        const check = checks[String(row.id)]
+        if (!check) return row
+        const current = row.publishCheck || emptyPublishCheck()
+        if (current.outcome === check.outcome && current.checkedAt === check.checkedAt) return row
+        return { ...row, publishCheck: { ...emptyPublishCheck(), ...check } }
+      })
+      accounts.value = merged
+      return accounts.value
+    } catch (error) {
+      console.warn('加载发布自检结论失败（账号列表继续可用）:', error)
       return accounts.value
     }
   }
@@ -245,6 +303,8 @@ export const useAccountStore = defineStore('account', () => {
     loadHealth,
     applySessions,
     loadSessions,
+    applyPublishCheck,
+    loadPublishChecks,
     loadAccounts,
     addAccount,
     updateAccount,

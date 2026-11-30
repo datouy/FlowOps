@@ -68,8 +68,8 @@ const scheduledItems = ref([])
 const suggest = ref({ platforms: [], conflicts: [] })
 const weekOffset = ref(0)
 
-const platformNames = {1:'小红书',2:'视频号',3:'抖音',4:'快手',5:'微博',6:'百家号'}
-const platformTags = {1:'info',2:'warning',3:'danger',4:'success',5:'danger',6:'primary'}
+const platformNames = {1:'小红书',2:'视频号',3:'抖音',4:'快手',5:'微博',6:'百家号',7:'虎扑',8:'YouTube',9:'TikTok',10:'支付宝生活号'}
+const platformTags = {1:'info',2:'warning',3:'danger',4:'success',5:'danger',6:'primary',7:'warning',8:'danger',9:'info',10:'success'}
 const platformName = t => platformNames[t] || ('类型' + t)
 const platformTag = t => platformTags[t] || 'info'
 

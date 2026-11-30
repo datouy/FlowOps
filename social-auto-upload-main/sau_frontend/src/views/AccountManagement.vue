@@ -171,6 +171,23 @@
                         :loading="dmProbingId === scope.row.id"
                         @click="handleProbeDm(scope.row)"
                       >检测私信</el-button>
+                      <!-- 发布自检：登录正常 ≠ 能发布（实名/开通/降权/改版都会挡住） -->
+                      <el-tooltip :content="publishCheckTooltip(scope.row)" placement="top">
+                        <el-button
+                          link
+                          size="small"
+                          class="dm-probe-button"
+                          :loading="publishCheckingId === scope.row.id"
+                          :disabled="scope.row.automation?.paused"
+                          @click="handlePublishCheck(scope.row)"
+                        >发布自检</el-button>
+                      </el-tooltip>
+                      <el-tag
+                        v-if="scope.row.publishCheck?.outcome"
+                        size="small"
+                        class="publish-check-tag"
+                        :type="publishCheckTagType(scope.row)"
+                      >{{ publishCheckLabel(scope.row) }}</el-tag>
                     </div>
                   </template>
                 </el-table-column>
@@ -298,6 +315,12 @@
               一次扫码就够了：登录后如果这个微信还管理着其它视频号，请在上方窗口左上角切换到下一个频道，
               系统会用<strong>同一个会话</strong>逐个保存；全部完成后点「完成并关闭」。
               不要为每个视频号单独扫一次码——微信只保留最近一次登录的会话，会把先前登录的号挤下线。
+            </span>
+            <!-- 对标蚁小二：授权入口直接告诉用户"能保活多久" -->
+            <span class="keepalive-note">
+              保活：系统每 <strong>{{ currentKeepalive.touchHours }}</strong> 小时自动访问一次平台，刷新设备票据；
+              登录窗口<strong>{{ currentKeepalive.windowText }}</strong>；
+              剩余不足 <strong>{{ currentKeepalive.warnDays }}</strong> 天开始预警，到期需重新扫码。
             </span>
           </div>
         </el-form-item>
@@ -631,14 +654,19 @@ const appStore = useAppStore()
 
 // 平台元数据：标签页、添加账号下拉框和扫码登录共用同一份配置
 const platformMeta = {
-  '快手': { key: 'kuaishou', type: 4 },
+  '快手': { key: 'kuaishou', type: 4, loginKey: 'kuaishou' },
   '抖音': { key: 'douyin', type: 3, loginKey: 'douyin' },
   // 视频号的标签页 key 用 channels，但官方登录窗口只认 tencent：
   // 两个 key 分开维护，避免把 channels 传给 /interactiveLogin/start 被 400。
   '视频号': { key: 'channels', type: 2, loginKey: 'tencent' },
   '小红书': { key: 'xiaohongshu', type: 1, loginKey: 'xiaohongshu' },
-  '微博': { key: 'weibo', type: 5 },
-  '百家号': { key: 'baijiahao', type: 6 }
+  '微博': { key: 'weibo', type: 5, loginKey: 'weibo' },
+  '百家号': { key: 'baijiahao', type: 6, loginKey: 'baijiahao' },
+  // 2026-11-30：这些平台原来只能走旧扫码队列，现在统一进官方登录窗口
+  '虎扑': { key: 'hupu', type: 7, loginKey: 'hupu' },
+  'YouTube': { key: 'youtube', type: 8, loginKey: 'youtube' },
+  'TikTok': { key: 'tiktok', type: 9, loginKey: 'tiktok' },
+  '支付宝生活号': { key: 'alipay', type: 10, loginKey: 'alipay' }
 }
 const platformOptions = Object.keys(platformMeta)
 // 走"官方登录窗口"的平台：把平台真实登录页拉到对话框里完成登录。
@@ -721,6 +749,8 @@ onMounted(() => {
   fetchAccountsQuick()
   // 会话摘要单独拉一次（一次请求拿全量），失败不影响账号列表
   accountStore.loadSessions()
+  // 发布自检结论也一次拉全量：账号卡片上要显示"上次自检是否可发布"
+  accountStore.loadPublishChecks()
 })
 
 // 单账号复检：走 /api/v2/accounts/<id>/check，回写状态/最后校验时间/失效原因
@@ -787,9 +817,82 @@ const handleProbeDm = async (row) => {
   }
 }
 
+// ---- 发布自检：登录正常 ≠ 能发布 ----
+// 平台会因为实名/开通权限/绑定手机/降权把发布页关掉，而账号页仍显示"正常"。
+// 自检用该账号自己的 profile 打开发布页做只读判断，结论落库并显示在这里。
+const publishCheckingId = ref(null)
+
+const PUBLISH_OUTCOME_LABELS = {
+  ready: '可发布',
+  ineligible: '无发布权限',
+  login_required: '需重新登录',
+  risk: '风控拦截',
+  network: '网络异常',
+  unknown: '待确认',
+  probe_failed: '自检失败'
+}
+
+const publishCheckLabel = (row) => PUBLISH_OUTCOME_LABELS[row?.publishCheck?.outcome] || '未自检'
+
+const publishCheckTagType = (row) => ({
+  ready: 'success',
+  ineligible: 'danger',
+  login_required: 'danger',
+  risk: 'warning',
+  network: 'info',
+  unknown: 'warning',
+  probe_failed: 'info'
+}[row?.publishCheck?.outcome] || 'info')
+
+const needsPublishProbe = (row) => {
+  const check = row?.publishCheck || {}
+  if (!check.outcome) return true
+  if (['ineligible', 'login_required', 'unknown', 'network', 'risk', 'probe_failed'].includes(check.outcome)) {
+    return true
+  }
+  // 超过 24 小时的结论不再算"新鲜"，权限可能已经变了
+  const at = Date.parse(String(check.checkedAt || '').replace(/-/g, '/'))
+  return Number.isFinite(at) ? (Date.now() - at > 24 * 3600 * 1000) : false
+}
+
+const publishCheckTooltip = (row) => {
+  const check = row?.publishCheck || {}
+  if (!check.outcome) {
+    return '还没做过发布自检：点一下用该账号打开发布页，确认真实能否发布（只读，不会发东西）'
+  }
+  const when = check.checkedAt ? `（${check.checkedAt}）` : ''
+  return `${publishCheckLabel(row)}${when}：${check.reason || '无说明'}`
+}
+
+const handlePublishCheck = async (row) => {
+  if (publishCheckingId.value) return
+  publishCheckingId.value = row.id
+  try {
+    const res = await accountApi.checkPublishEligibility(row.id)
+    const data = res?.data || {}
+    if (data.skipped) {
+      ElMessage.warning(data.reason || '该账号自动动作已暂停，未打开页面')
+      return
+    }
+    const outcome = data.outcome || ''
+    if (outcome === 'ready') {
+      ElMessage.success(`发布自检通过：${data.reason || '发布页可达'}`)
+    } else if (outcome === 'ineligible' || outcome === 'login_required') {
+      ElMessage.error(`发布自检未通过：${data.reason || outcome}`)
+    } else {
+      ElMessage.warning(data.reason || '自检没给出明确结论，稍后重试')
+    }
+    accountStore.applyPublishCheck(row.id, data)
+    await accountStore.loadHealth()
+  } catch (error) {
+    console.error('发布自检失败:', error)
+  } finally {
+    publishCheckingId.value = null
+  }
+}
+
 // 后端逐项判断；这里仅做展示映射，不再从“账号状态正常”推导其它能力。
-const accountCapabilities = (row) => {
-  const capabilities = row?.capabilities || {}
+const accountCapabilities = (row) => {  const capabilities = row?.capabilities || {}
   return Object.entries(CAPABILITY_LABELS).map(([key, label]) => {
     const item = capabilities[key] || {
       ok: false,
@@ -1074,6 +1177,25 @@ const interactiveLoginStatus = ref('')
 const interactiveBrowserLive = computed(() =>
   ['starting', 'running', 'collecting'].includes(interactiveLoginStatus.value)
 )
+
+// 当前平台的保活口径：多久触达一次 / 窗口最长多久 / 多少天开始预警。
+// 数字来自后端 /api/v2/keeper/status 的 platformKeepalive，不在前端写死。
+const currentKeepalive = computed(() => {
+  const label = interactiveLoginPlatform.value
+  const rows = accountStore.keeper?.platformKeepalive || []
+  const row = rows.find(item => item.label === label) || {}
+  const hours = Number(row.touchHours || 0)
+  const maxDays = Number(row.maxWindowDays)
+  const warnDays = Number(row.warnDays || accountStore.keeper?.warnDays || 30)
+  const windowText = Number.isFinite(maxDays) && maxDays > 0
+    ? `上限约 ${maxDays} 天（${row.windowSource || '平台固定窗口'}）`
+    : '按平台会话有效期自动换算'
+  return {
+    touchHours: hours > 0 ? hours : '—',
+    windowText,
+    warnDays
+  }
+})
 const interactiveLoginMessage = ref('')
 const interactiveLoginId = ref('')
 const interactiveLoginPlatform = ref('')
@@ -1087,6 +1209,11 @@ const INTERACTIVE_REQUEST_TIMEOUT_MS = 8000
 let interactivePollTimer = null
 let interactiveActionRefreshTimer = null
 let interactiveCompletionTimer = null
+// 「已经处理过成功」的独立标记。
+// 不能用 interactiveLoginStatus === 'success' 当判据：轮询会先把 status 写成
+// success 再调用 completeInteractiveLogin，那个判据会让关闭逻辑直接 return，
+// 结果就是"提示成功但窗口不关"。
+let interactiveLoginCompleted = false
 let interactivePollGeneration = 0
 let interactiveFrameLoading = false
 let interactiveFrameObjectUrl = ''
@@ -1650,6 +1777,7 @@ const resetInteractiveLogin = () => {
   interactiveLoginId.value = ''
   interactiveLoginPlatform.value = ''
   interactiveSavedCount.value = 0
+  interactiveLoginCompleted = false
   remoteInputText.value = ''
   remotePointerDown.value = false
   interactiveFrameLoading = false
@@ -1718,13 +1846,15 @@ const refreshInteractiveFrame = async ({ force = false, version = null } = {}) =
 }
 
 const completeInteractiveLogin = () => {
-  if (interactiveLoginStatus.value === 'success') return
+  if (interactiveLoginCompleted) return
+  interactiveLoginCompleted = true
   interactiveLoginStatus.value = 'success'
-  interactiveLoginMessage.value = '登录成功，账号和 Cookie 已保存'
+  interactiveLoginMessage.value = interactiveLoginMessage.value || '登录成功，账号和 Cookie 已保存'
   clearInteractiveTimers({ abort: false })
   interactiveCompletionTimer = window.setTimeout(async () => {
     interactiveCompletionTimer = null
-    if (!accountPageActive) return
+    // 页面被切走也要关：对话框属于本组件，留着只会让用户回来时看到
+    // "成功但不关"的僵尸状态（以前就是这个表现）。
     dialogVisible.value = false
     interactiveLoginActive.value = false
     reLoginMode.value = false
@@ -1787,6 +1917,12 @@ const pollInteractiveLogin = async () => {
         accountStore.loadHealth()
       }
     }
+    // 成功必须先处理：completeInteractiveLogin 负责"关窗口 + 关对话框"，
+    // 放在 status 赋值之后就永远进不去（判据会以为已经处理过）。
+    if (data.status === 'success') {
+      completeInteractiveLogin()
+      return
+    }
     const version = Number(data.version)
     const nextStatus = data.status || interactiveLoginStatus.value
     interactiveLoginStatus.value = nextStatus
@@ -1805,9 +1941,7 @@ const pollInteractiveLogin = async () => {
       // 会把刚保存的会话挤下线。
       return
     }
-    if (data.status === 'success') {
-      completeInteractiveLogin()
-    } else if (data.status === 'failed' || data.status === 'expired') {
+    if (data.status === 'failed' || data.status === 'expired') {
       clearInteractiveTimers()
       interactiveLoginMessage.value = data.message || '官方登录窗口异常退出'
       ElMessage.error(interactiveLoginMessage.value)
@@ -1863,6 +1997,7 @@ const startInteractiveLogin = async (name, accountId = null, platform = 'douyin'
     : `正在打开${platformLabel}官方登录窗口`
   interactiveLoginPlatform.value = platformLabel
   interactiveSavedCount.value = 0
+  interactiveLoginCompleted = false
   currentAccountName.value = name
   currentAccountId.value = accountId
   try {
@@ -2514,6 +2649,12 @@ onBeforeUnmount(() => {
     font-size: 12px;
   }
 
+  // 发布自检结论（可发布 / 无权限 / 需重新登录 …）
+  .publish-check-tag {
+    margin-top: 4px;
+    margin-left: 6px;
+  }
+
   .account-list-container {
     .account-toolbar {
       display: flex;
@@ -2883,6 +3024,21 @@ onBeforeUnmount(() => {
     strong {
       color: #303133;
       font-size: 13px;
+    }
+
+    // "能保活多久"提示：授权前就能看到，不用签完再去猜
+    .keepalive-note {
+      margin-top: 2px;
+      padding: 6px 8px;
+      border-radius: 4px;
+      background: #f4f8ff;
+      color: #4a5a75;
+      line-height: 1.6;
+
+      strong {
+        font-size: 12px;
+        color: #1f6feb;
+      }
     }
   }
 
