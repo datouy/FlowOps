@@ -1,3 +1,4 @@
+import conf_bootstrap  # noqa: F401 - 首次运行自动从 conf.example.py 生成 conf.py
 import asyncio
 import atexit
 import json

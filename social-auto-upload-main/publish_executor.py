@@ -9,6 +9,9 @@ truth; no HTTP request stays open while a browser publishes.
 from __future__ import annotations
 
 import os
+
+import conf_bootstrap  # noqa: F401 - 首次运行自动从 conf.example.py 生成 conf.py
+
 import signal
 import threading
 

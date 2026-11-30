@@ -18,8 +18,24 @@ def get_conn():
     return connect(DB, timeout=30)
 
 
+#: file_records 基表定义，与 ``db/createTable.py`` 保持一致。
+#: 全新环境（没有 db/database.db）里 material_ops 是最先被 import 的建表方，
+#: 基表不存在时 PRAGMA 只会拿到空列集，后面的 ALTER 直接抛 no such table。
+BASE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS file_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename TEXT NOT NULL,
+    filesize REAL,
+    upload_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+    file_path TEXT,
+    uploaded_by TEXT NOT NULL DEFAULT ''
+)
+"""
+
+
 def init_db():
     with get_conn() as c:
+        c.execute(BASE_SCHEMA_SQL)
         cols = {r["name"] for r in c.execute("PRAGMA table_info(file_records)").fetchall()}
         if "tags" not in cols:
             c.execute("ALTER TABLE file_records ADD COLUMN tags TEXT DEFAULT ''")
