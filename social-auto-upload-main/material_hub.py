@@ -1213,7 +1213,13 @@ def register(app) -> None:
 
     @app.route("/hub/platforms", methods=["GET"])
     def hub_platforms():
-        return jsonify({"code": 200, "data": PLATFORM_CAPABILITY, "msg": None})
+        """平台能力 + 当前是否真有可用账号（没登录的平台搜了也是空，提前告诉前端）。"""
+        data: dict[str, Any] = {}
+        for key, meta in PLATFORM_CAPABILITY.items():
+            item = dict(meta)
+            item["has_account"] = _cookie_for(key) is not None
+            data[key] = item
+        return jsonify({"code": 200, "data": data, "msg": None})
 
     @app.route("/hub/search", methods=["POST"])
     def hub_search():
