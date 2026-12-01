@@ -151,6 +151,11 @@ TOKENS_FILE = _env_text("YUNCE_TOKENS_FILE")
 # 用于迁移期和应急引导管理员。
 PERSONAL_AUTH = _as_bool(_env_text("YUNCE_PERSONAL_AUTH"))
 
+# Portable demo fallback: when no real platform account is connected, show the
+# bundled sample conversations instead of an empty inbox. Real accounts always
+# take precedence, so enabling demo mode never hides a user's live data.
+DEMO_MODE = _as_bool(_env_text("YUNCE_DEMO_MODE"))
+
 # 单密码门禁：只需要一个密码就能进工作台（不需要用户名、不需要令牌）。
 # 密码由使用者在 .env 里自己定义；留空表示不启用。
 ACCESS_PASSWORD = _env_text("YUNCE_ACCESS_PASSWORD")

@@ -19,6 +19,7 @@ import publish_jobs
 import stats_reflow
 from db_utils import connect, record_schema_version
 from myUtils.platform_registry import PLATFORM_NAMES
+from utils.log import logger
 from utils.pagination import page_args, page_meta
 
 bp = Blueprint("ops_center", __name__)
@@ -267,6 +268,33 @@ def todo_summary():
             priority_items = dm_ops.priority_leads(6)
     except Exception:
         priority_items = []
+    follow_up_counts = {"overdue": 0, "today": 0, "unassigned": 0}
+    work_item_counts = {"active": 0, "overdue": 0, "mine": 0}
+    try:
+        import p0_workspace
+
+        p0_workspace.sync_work_items()
+        lead_data = p0_workspace._lead_workbench() if dm_ops is not None else {}
+        follow_up_counts = {
+            "overdue": int((lead_data.get("metrics") or {}).get("overdue") or 0),
+            "today": int((lead_data.get("metrics") or {}).get("today") or 0),
+            "unassigned": int((lead_data.get("metrics") or {}).get("unassigned") or 0),
+        }
+        actor = p0_workspace._actor()
+        with dm_ops.get_conn() as c:
+            work_item_counts["active"] = int(c.execute(
+                "SELECT COUNT(*) FROM ops_work_items WHERE status IN ('open','claimed','snoozed')"
+            ).fetchone()[0] or 0)
+            work_item_counts["overdue"] = int(c.execute(
+                "SELECT COUNT(*) FROM ops_work_items WHERE status IN ('open','claimed','snoozed') "
+                "AND due_at IS NOT NULL AND due_at<?", (now.strftime("%Y-%m-%d %H:%M:%S"),)
+            ).fetchone()[0] or 0)
+            work_item_counts["mine"] = int(c.execute(
+                "SELECT COUNT(*) FROM ops_work_items WHERE status IN ('open','claimed','snoozed') "
+                "AND (owner_user_id=? OR owner_name=?)", (actor["user_id"], actor["name"])
+            ).fetchone()[0] or 0)
+    except Exception as exc:
+        logger.warning("加载 P0 工作台摘要失败: {}", exc)
     items = []
     urgent_leads = sum(1 for lead in priority_items if lead.get("priority") == "urgent")
     if priority_items:
@@ -274,6 +302,16 @@ def todo_summary():
             "type": "lead", "level": "high" if urgent_leads else "normal",
             "text": f"今天优先跟进 {len(priority_items)} 个线索"
                     + (f"，其中 {urgent_leads} 个建议立即联系" if urgent_leads else ""),
+        })
+    if follow_up_counts["overdue"]:
+        items.append({
+            "type": "followup", "level": "high",
+            "text": f"{follow_up_counts['overdue']} 个线索跟进已超时",
+        })
+    elif follow_up_counts["today"]:
+        items.append({
+            "type": "followup", "level": "normal",
+            "text": f"今天还有 {follow_up_counts['today']} 个线索待跟进",
         })
     if high_intent:
         items.append({"type": "message", "level": "high", "text": f"{high_intent} 条高意向留言待回复"})
@@ -300,7 +338,12 @@ def todo_summary():
                    "scheduled_today": scheduled_today, "last_sync": last_sync,
                    "expired_accounts": expired, "unused_assets": unused_assets,
                    "auto_ready": auto_ready, "priority_leads": len(priority_items),
-                   "urgent_leads": urgent_leads},
+                   "urgent_leads": urgent_leads, "overdue_followups": follow_up_counts["overdue"],
+                   "today_followups": follow_up_counts["today"],
+                   "unassigned_leads": follow_up_counts["unassigned"],
+                   "active_work_items": work_item_counts["active"],
+                   "overdue_work_items": work_item_counts["overdue"],
+                   "my_work_items": work_item_counts["mine"]},
         "priority_leads": priority_items,
     }
     _TODO_CACHE[cache_key] = (time.monotonic(), payload)

@@ -73,6 +73,10 @@ deploy/data/
 deploy/backups/
 deploy/.env.deploy
 deploy/out/
+/release/
+/release-cache/
+/release-work/
+/app/
 
 # ---- 本地演示/调试产物（截图、录屏、探针脚本输出，不进仓库）----
 .demo-artifacts/
@@ -106,6 +110,12 @@ social-auto-upload-main/.github/
 
 # ---- 2026-11-26 仓库瘦身：测试与 CI 不进仓库（本地保留以便验证）----
 .github/
+!.github/
+!.github/ISSUE_TEMPLATE/
+!.github/ISSUE_TEMPLATE/*.yml
+!.github/SUPPORT.md
+!.github/PULL_REQUEST_TEMPLATE.md
+/social-auto-upload-main/.github/
 social-auto-upload-main/tests/
 social-auto-upload-main/sau_frontend/e2e/
 social-auto-upload-main/sau_frontend/playwright.config.js

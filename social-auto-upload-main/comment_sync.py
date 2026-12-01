@@ -244,6 +244,15 @@ def upsert_comment_items(
                     ),
                 )
                 saved += 1
+            try:
+                import p0_workspace
+
+                rows = [dict(row) for row in conn.execute(
+                    "SELECT * FROM comment_items WHERE updated_at=?", (now,)
+                ).fetchall()]
+                p0_workspace.annotate_comment_rows(conn, rows)
+            except Exception as exc:
+                logger.warning("评论商机识别失败: {}", exc)
     except Exception as exc:
         logger.warning("评论运营表写入失败: {}", exc)
         return 0

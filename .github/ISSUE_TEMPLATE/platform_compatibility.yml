@@ -1,0 +1,88 @@
+name: 平台兼容性 / Platform compatibility
+description: 提交真实账号下的登录、发布、私信或数据流水线结果
+title: "[Platform] "
+labels: ["platform"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        该模板用于把 Beta/实验性平台升级为“已验证”。请勿提交 Cookie、二维码内容、手机号、客户姓名或完整聊天记录。
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      options:
+        - 抖音
+        - 小红书
+        - 视频号
+        - 快手
+        - 微博
+        - 百家号
+        - 其他
+    validations:
+      required: true
+
+  - type: dropdown
+    id: action
+    attributes:
+      label: 验证动作
+      multiple: true
+      options:
+        - 二维码登录
+        - 视频发布
+        - 图文发布
+        - 定时发布
+        - 私信同步
+        - 私信回复
+        - 评论同步
+        - 数据回流
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 云策版本
+      placeholder: v0.1.0 / commit SHA
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 环境
+      description: Windows、Chrome/Chromium、网络类型和账号数量。
+      placeholder: Windows 11, bundled Chromium, 2 accounts
+    validations:
+      required: true
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: 结果
+      options:
+        - 成功，可复现
+        - 部分成功
+        - 失败
+        - 不稳定，时好时坏
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 脱敏证据
+      description: 任务 ID、错误码、脱敏截图或远端作品是否真的可见。
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: authorization
+    attributes:
+      label: 授权与隐私
+      options:
+        - label: 我使用了自己拥有或明确获授权的账号。
+          required: true
+        - label: 我已隐藏 Cookie、二维码、客户隐私、访问令牌和聊天正文。
+          required: true

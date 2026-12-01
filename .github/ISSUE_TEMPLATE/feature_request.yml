@@ -1,0 +1,58 @@
+name: 功能建议 / Feature request
+description: 描述要解决的运营问题和期望结果
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你正在解决什么运营问题？
+      description: 请描述当前工作流、频率和损失，而不只列一个按钮名称。
+      placeholder: 每天有多个平台账号，客服需要手动把预算和出行日期复制到表格。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 相关模块
+      multiple: true
+      options:
+        - 安装与启动
+        - 内容生产 / AI
+        - 发布 / 素材
+        - 私信 / 评论
+        - 线索 / 跟进
+        - 数据 / 周报
+        - 权限 / 团队
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 希望得到的结果
+      description: 描述成功时用户能完成什么，而不是要求某种具体技术实现。
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 目前如何绕过
+      description: 现有人工步骤、其他工具或替代方案。
+
+  - type: input
+    id: scenario
+    attributes:
+      label: 账号规模或行业场景
+      placeholder: 旅行社，3 个平台，8 个账号，每天约 120 条咨询
+
+  - type: checkboxes
+    id: pilot
+    attributes:
+      label: 参与验证
+      options:
+        - label: 我愿意在脱敏环境中参与需求验证或试用。
+          required: false

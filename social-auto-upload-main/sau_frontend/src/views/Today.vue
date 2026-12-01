@@ -241,6 +241,8 @@
       </div>
     </section>
 
+    <TodayWorkItems />
+
     <section v-if="priorityLeads.length" class="leads-panel" aria-labelledby="leads-title">
       <div class="section-heading">
         <h2 id="leads-title">优先跟进</h2>
@@ -274,6 +276,7 @@ import { ArrowRight } from '@element-plus/icons-vue'
 import { http } from '@/utils/request'
 import { useAccountStore } from '@/stores/account'
 import { useLivePolling } from '@/composables/useLivePolling'
+import TodayWorkItems from '@/components/TodayWorkItems.vue'
 
 const router = useRouter()
 const accountStore = useAccountStore()
@@ -397,6 +400,15 @@ const cockpitMetrics = computed(() => [
     detail: highIntent.value + ' 个高意向',
     tone: dmPending.value ? 'warning' : 'neutral',
     to: '/inbox?view=messages'
+  },
+  {
+    key: 'followups',
+    label: '线索跟进',
+    value: Number(todo.value.counts?.overdue_followups || 0),
+    unit: '超时',
+    detail: `今天 ${Number(todo.value.counts?.today_followups || 0)} 个 · 待分配 ${Number(todo.value.counts?.unassigned_leads || 0)} 个`,
+    tone: Number(todo.value.counts?.overdue_followups || 0) ? 'danger' : 'good',
+    to: '/inbox?view=messages&tab=followup'
   },
   {
     key: 'sync',
@@ -617,7 +629,7 @@ onMounted(load)
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 10px;
   margin-bottom: 18px;
 }

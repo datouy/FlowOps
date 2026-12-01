@@ -34,13 +34,15 @@
 """
 from __future__ import annotations
 
+import sys
+
 import conf_bootstrap  # noqa: F401 - 首次运行自动从 conf.example.py 生成 conf.py
 
 import argparse
+import html
 import json
 import os
 import re
-import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +54,23 @@ from db_utils import connect
 
 DB = Path(BASE_DIR) / "db" / "database.db"
 COOKIE_DIR = Path(BASE_DIR) / "cookies"
+
+_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+
+
+def _configure_stdio() -> None:
+    """Keep emoji in platform titles from crashing a GBK Windows console."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+_configure_stdio()
 
 MEDIA_IMAGE = "image"
 MEDIA_VIDEO = "video"
@@ -78,15 +97,17 @@ PLATFORM_CAPABILITY: dict[str, dict[str, Any]] = {
         "name": "抖音",
         "supported": True,
         "need_login": True,
+        "public_fallback": True,
         "media_types": (MEDIA_VIDEO, MEDIA_IMAGE),
-        "note": "综合搜索页 + XHR 拦截；图集归为 image",
+        "note": "登录后实时搜索；未登录时自动搜公开图片索引",
     },
     "xiaohongshu": {
         "name": "小红书",
         "supported": True,
         "need_login": True,
+        "public_fallback": True,
         "media_types": (MEDIA_IMAGE, MEDIA_VIDEO),
-        "note": "search_result 页 + /api/sns/web/v1/search/notes 拦截",
+        "note": "登录后实时搜索；未登录时自动搜公开图片索引",
     },
     "weibo": {
         "name": "微博",
@@ -99,8 +120,9 @@ PLATFORM_CAPABILITY: dict[str, dict[str, Any]] = {
         "name": "快手",
         "supported": True,
         "need_login": True,
+        "public_fallback": True,
         "media_types": (MEDIA_VIDEO, MEDIA_IMAGE),
-        "note": "搜索页 XHR 拦截；签名由页面自带",
+        "note": "登录后实时搜索；未登录时自动搜公开图片索引",
     },
     "tencent": {
         "name": "视频号",
@@ -564,6 +586,191 @@ PARSERS: dict[str, Callable[[Any, str], list[dict[str, Any]]]] = {
     "kuaishou": parse_kuaishou,
 }
 
+
+# 公开图片索引兜底：平台官方搜索在未登录时明确要求登录，但站内帖子仍会被
+# 公开图片搜索收录。这里只使用索引返回的公开标题、帖子链接和图片地址，不要求
+# 账号 Cookie；登录账号仍然优先走下面的平台实时搜索。
+PUBLIC_IMAGE_SEARCH_DOMAINS = {
+    "douyin": "douyin.com",
+    "xiaohongshu": "xiaohongshu.com",
+    "kuaishou": "kuaishou.com",
+}
+
+_PUBLIC_ITEM_PATHS = {
+    "douyin": re.compile(r"/(?:note|video)/(\d+)"),
+    "xiaohongshu": re.compile(r"/(?:discovery/item|explore)/([0-9a-fA-F]+)"),
+    "kuaishou": re.compile(r"/(?:short-video|photo)/([A-Za-z0-9_-]+)"),
+}
+
+_PUBLIC_SEARCH_HEADERS = {
+    "User-Agent": _UA,
+    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Referer": "https://image.so.com/",
+}
+
+
+def _https_url(value: Any) -> str:
+    url = html.unescape(str(value or "").strip())
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("http://"):
+        url = "https://" + url[7:]
+    return url
+
+
+def parse_public_image_item(
+    platform: str, row: Any, keyword: str = ""
+) -> dict[str, Any] | None:
+    """Normalize one public-index image result into the material-hub schema."""
+    if not isinstance(row, dict):
+        return None
+    platform = normalize_platform(platform)
+    domain = PUBLIC_IMAGE_SEARCH_DOMAINS.get(platform)
+    item_path = _PUBLIC_ITEM_PATHS.get(platform)
+    if not domain or not item_path:
+        return None
+
+    page_url = _https_url(row.get("link"))
+    site = str(row.get("site") or row.get("dspurl") or "").lower()
+    if domain not in site and domain not in page_url.lower():
+        return None
+    match = item_path.search(page_url)
+    if not match:
+        return None
+    item_id = match.group(1)
+
+    title = html.unescape(str(row.get("title") or ""))
+    title = re.sub(r'\s+href\s*=.*$', "", title, flags=re.I)
+    title = re.sub(r"<[^>]+>", " ", title)
+    title = " ".join(title.split())[:500]
+    cover = _https_url(
+        row.get("thumb_bak") or row.get("thumb") or row.get("img")
+    )
+    if not title:
+        title = f"{PLATFORM_CAPABILITY[platform]['name']}公开图片"
+    if not cover:
+        return None
+
+    return make_item(
+        platform=platform,
+        item_id=item_id,
+        # 该通道提供的是公开帖子中的图片资源。帖子可能原本带视频，但在没有
+        # 登录态时拿不到视频直链，不能把封面图伪装成可下载视频。
+        media_type=MEDIA_IMAGE,
+        title=title,
+        cover_url=cover,
+        page_url=page_url,
+        media_url=cover,
+        keyword=keyword,
+        raw={
+            "provider": "360-image-search",
+            "site": site,
+            "original_link": page_url,
+        },
+    )
+
+
+def parse_public_image_search(
+    payload: Any, platform: str, keyword: str = ""
+) -> list[dict[str, Any]]:
+    rows = (payload or {}).get("list") or []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = parse_public_image_item(platform, row, keyword)
+        if item:
+            out.append(item)
+    return out
+
+
+def collect_public_image_search(
+    platform: str, keyword: str, *, limit: int = 0
+) -> list[dict[str, Any]]:
+    """Search public indexed platform posts without an account or cookie."""
+    import requests
+
+    platform = normalize_platform(platform)
+    domain = PUBLIC_IMAGE_SEARCH_DOMAINS.get(platform)
+    if not domain:
+        raise ValueError(f"{platform} 没有公开索引搜索通道")
+
+    wanted = max(0, int(limit or 0))
+    max_pages = max(
+        1,
+        int(os.environ.get("FLOWOPS_HUB_PUBLIC_MAX_PAGES", "12") or 12),
+    )
+    query = f"site:{domain} {keyword}".strip()
+    session = requests.Session()
+    timeout = (8, 20)
+
+    response = session.get(
+        "https://image.so.com/i",
+        params={"q": query},
+        headers=_PUBLIC_SEARCH_HEADERS,
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    response.encoding = "utf-8"
+    match = re.search(
+        r'<script type="text/data" id="initData">(.*?)</script>',
+        response.text,
+        re.S,
+    )
+    if not match:
+        raise RuntimeError("公开索引页面结构已变化")
+    payload = json.loads(match.group(1))
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    page_count = 0
+    while page_count < max_pages:
+        page_count += 1
+        for item in parse_public_image_search(payload, platform, keyword):
+            if item["item_id"] in seen:
+                continue
+            seen.add(item["item_id"])
+            items.append(item)
+            if wanted and len(items) >= wanted:
+                return items[:wanted]
+
+        rows = payload.get("list") or []
+        if payload.get("end") or not rows:
+            break
+        indexes = [int(row.get("index")) for row in rows if str(row.get("index") or "").isdigit()]
+        next_pn = max(indexes) + 1 if indexes else page_count * 100
+        params = {
+            "q": query,
+            "qtag": "",
+            "pd": 1,
+            "pn": next_pn,
+            "correct": query,
+            "adstar": 0,
+            "tab": "all",
+            "sid": payload.get("sid") or "",
+            "ras": payload.get("ras") or 0,
+            "cn": payload.get("cn") or 0,
+            "gn": payload.get("gn") or 0,
+            "kn": payload.get("kn") or 0,
+            "crn": payload.get("crn") or 0,
+            "bxn": payload.get("bxn") or 0,
+            "cuben": payload.get("cuben") or 0,
+            "pornn": payload.get("pornn") or 0,
+            "manun": payload.get("manun") or 0,
+            "sn": next_pn,
+            "ps": payload.get("ps") or 100,
+            "pc": payload.get("pc") or 100,
+        }
+        response = session.get(
+            "https://image.so.com/j",
+            params=params,
+            headers=_PUBLIC_SEARCH_HEADERS,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+
+    return items[:wanted] if wanted else items
+
 #: 每个平台：搜索页 URL（按格式分档）、要拦的响应 URL 片段
 BROWSER_PROBES: dict[str, dict[str, Any]] = {
     "douyin": {
@@ -1017,6 +1224,9 @@ def collect_isolated(
         cmd += ["--media-type", str(m)]
     if not headless:
         cmd.append("--headed")
+    child_env = os.environ.copy()
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    child_env["PYTHONUTF8"] = "1"
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -1025,6 +1235,7 @@ def collect_isolated(
         errors="replace",
         timeout=timeout,
         cwd=str(BASE_DIR),
+        env=child_env,
     )
     for line in reversed((proc.stdout or "").splitlines()):
         if line.startswith(_MARK):
@@ -1081,23 +1292,58 @@ def search(
             result["skipped"][platform] = meta["note"]
             continue
         wanted_types = _media_for(platform, media_types)
-        try:
-            if platform == "weibo":
-                items = collect_weibo(keyword, limit=limit)
-            elif isolate:
-                items = collect_isolated(
-                    platform, keyword, limit=limit, media_types=wanted_types, headless=headless
-                )
-            else:
-                items = collect_via_browser(
-                    platform, keyword, limit=limit, media_types=wanted_types, headless=headless
-                )
-        except Exception as exc:  # 单平台失败不影响整体
-            result["errors"][platform] = f"{type(exc).__name__}: {exc}"
-            continue
+        public_fallback = platform in PUBLIC_IMAGE_SEARCH_DOMAINS
+        native_error: Exception | None = None
+        items: list[dict[str, Any]] = []
+        used_public_index = False
+        has_login = platform == "weibo" or _cookie_for(platform) is not None
+
+        if has_login:
+            try:
+                if platform == "weibo":
+                    items = collect_weibo(keyword, limit=limit)
+                elif isolate:
+                    items = collect_isolated(
+                        platform, keyword, limit=limit, media_types=wanted_types, headless=headless
+                    )
+                else:
+                    items = collect_via_browser(
+                        platform, keyword, limit=limit, media_types=wanted_types, headless=headless
+                    )
+            except Exception as exc:  # 登录态失效应优先尝试公开索引
+                native_error = exc
+                if not public_fallback:
+                    result["errors"][platform] = f"{type(exc).__name__}: {exc}"
+                    continue
+
+        if public_fallback and not items:
+            used_public_index = True
+            try:
+                items = collect_public_image_search(platform, keyword, limit=limit)
+            except Exception as exc:
+                if native_error is not None:
+                    result["errors"][platform] = (
+                        f"{type(native_error).__name__}: {native_error}; "
+                        f"公开索引: {type(exc).__name__}: {exc}"
+                    )
+                else:
+                    result["skipped"][platform] = (
+                        f"未登录公开索引暂不可用：{type(exc).__name__}: {exc}"
+                    )
+                continue
+            if not items and native_error is None:
+                result["skipped"][platform] = "未登录，公开索引暂未返回该关键词的图片"
+                continue
+            if not items and native_error is not None:
+                result["errors"][platform] = f"{type(native_error).__name__}: {native_error}"
+                continue
+
         if wanted_types:
             wanted = set(wanted_types)
             items = [i for i in items if i["media_type"] in wanted]
+        if used_public_index and not items:
+            result["skipped"][platform] = "未登录时公开索引只提供图片；如需视频请登录后搜索"
+            continue
         if persist:
             upsert_items(items)
         result["items"].extend(items)
@@ -1115,12 +1361,6 @@ _EXT_BY_CT = {
     "image/webp": ".webp",
     "image/heic": ".heic",
 }
-
-_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-)
-
 
 def _safe_name(text: str, fallback: str) -> str:
     name = re.sub(r'[\\/:*?"<>|\s#]+', "_", (text or "").strip())[:40]
@@ -1409,6 +1649,32 @@ def _selftest() -> int:
     )
     check("kuaishou 条数", len(ks) == 1, f"got={len(ks)}")
 
+    public_dy = parse_public_image_search(
+        {
+            "list": [
+                {
+                    "title": "漓江日落 📍桂林",
+                    "site": "www.douyin.com",
+                    "link": "http://www.douyin.com/note/7412345678901234567",
+                    "thumb": "https://p0.ssl.qhimgs1.com/dy.jpg",
+                },
+                {
+                    "title": "不属于该平台",
+                    "site": "example.com",
+                    "link": "https://example.com/post/1",
+                    "thumb": "https://example.com/1.jpg",
+                },
+            ]
+        },
+        "douyin",
+        "漓江",
+    )
+    check("公开索引 抖音条数", len(public_dy) == 1, f"got={len(public_dy)}")
+    public_title = public_dy[0]["title"] if public_dy else ""
+    check("公开索引 图片资源", bool(public_dy) and public_dy[0]["media_type"] == MEDIA_IMAGE)
+    check("公开索引 emoji 标题", "📍" in public_title, public_title)
+    check("公开索引 HTTPS", bool(public_dy) and public_dy[0]["page_url"].startswith("https://"))
+
     # 落库去重 + 筛选
     total = dy + xhs + wb + ks
     for it in total:
@@ -1500,12 +1766,12 @@ def main(argv: list[str] | None = None) -> int:
                 headless=not args.headed,
             )
             print(_MARK + json.dumps(
-                {"items": items, "error": "", "note": LAST_OPEN_NOTE}, ensure_ascii=False))
+                {"items": items, "error": "", "note": LAST_OPEN_NOTE}, ensure_ascii=True))
         except Exception as exc:
             detail = f"{type(exc).__name__}: {exc}"
             if LAST_OPEN_NOTE:
                 detail += f" [浏览器路径={LAST_OPEN_NOTE[:110]}]"
-            print(_MARK + json.dumps({"items": [], "error": detail}, ensure_ascii=False))
+            print(_MARK + json.dumps({"items": [], "error": detail}, ensure_ascii=True))
             return 1
         return 0
 

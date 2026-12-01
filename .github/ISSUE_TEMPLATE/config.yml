@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 查看使用说明 / Read the README
+    url: https://github.com/datouy/FlowOps#-三步开始
+    about: 下载体验包、查看平台状态和已知边界。
+  - name: 产品讨论与试用反馈 / Discussions
+    url: https://github.com/datouy/FlowOps/discussions
+    about: 分享使用场景、提问，或讨论尚未确认的问题。
+  - name: 微信反馈 / WeChat support
+    url: https://github.com/datouy/FlowOps#-反馈与交流
+    about: 查看作者微信二维码，适合试用交流与平台兼容性反馈。

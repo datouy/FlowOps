@@ -139,6 +139,29 @@
     </el-row>
 
     <el-card shadow="never" style="margin-top:16px">
+      <template #header><span>行动建议（下一条怎么改）</span></template>
+      <div v-if="!rec.hasData" class="empty-hint">{{ rec.text }}</div>
+      <div v-else class="rec-grid">
+        <div class="rec-block" v-if="rec.best.length">
+          <h4>可复刻的内容</h4>
+          <p v-for="b in rec.best.slice(0,3)" :key="b.title">{{ b.platform }}《{{ b.title }}》播放 {{ b.plays }}</p>
+        </div>
+        <div class="rec-block" v-if="rec.publishWindows.length">
+          <h4>建议发布时段</h4>
+          <p v-for="w in rec.publishWindows" :key="w.hour">{{ w.label }}（高播放内容 {{ w.count }} 条）</p>
+        </div>
+        <div class="rec-block" v-if="rec.anomalies.length">
+          <h4>需要排查的内容</h4>
+          <p v-for="a in rec.anomalies" :key="a.title">{{ a.platform }}《{{ a.title }}》播放 {{ a.plays }}，低于平台均值 {{ a.avgPlays }}</p>
+        </div>
+        <div class="rec-block" v-if="rec.baseline.length">
+          <h4>平台基准线</h4>
+          <p v-for="b in rec.baseline" :key="b.platform">{{ b.name }}：均播放 {{ b.avgPlays }}，均赞 {{ b.avgLikes }}（{{ b.contents }} 条）</p>
+        </div>
+      </div>
+    </el-card>
+
+    <el-card shadow="never" style="margin-top:16px">
       <template #header>
         <div class="card-head"><span>周报文字（可直接复制）</span><div><el-button size="small" @click="copyText">复制</el-button><el-button size="small" type="primary" @click="exportCsv">导出 CSV</el-button></div></div>
       </template>
@@ -151,6 +174,7 @@
 defineProps({ embedded: Boolean })
 import { ref, computed, onMounted } from 'vue'
 import { http } from '@/utils/request'
+import { insightsApi } from '@/api/growth'
 import { useAccountStore } from '@/stores/account'
 
 const accountStore = useAccountStore()
@@ -171,6 +195,8 @@ const report = ref({
   coverage: { days: 0, daysWithData: 0, missingDays: [], coverage: 0 },
   platforms: [], top_contents: [], text: '',
 })
+
+const rec = ref({ hasData: false, baseline: [], best: [], worst: [], publishWindows: [], anomalies: [], text: '' })
 
 const interactionRate = computed(() => {
   const p = Number(deltaPlays.value || 0)
@@ -256,6 +282,12 @@ async function load() {
   } catch (e) {
     series.value = []
   }
+  try {
+    const recR = await insightsApi.recommendations({ days: days.value })
+    rec.value = recR.data || rec.value
+  } catch (e) {
+    rec.value = { hasData: false, baseline: [], best: [], worst: [], publishWindows: [], anomalies: [], text: '' }
+  }
 }
 
 async function copyText() {
@@ -308,6 +340,11 @@ onMounted(async () => {
 .sub { color: #909399; font-size: 13px; margin: 0; }
 .stale { color: #e6a23c; margin-left: 6px; }
 .metric-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
+.rec-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+.rec-block { border: 1px solid #ebeef5; border-radius: 8px; padding: 12px 14px; }
+.rec-block h4 { margin: 0 0 8px; font-size: 13px; color: #303133; }
+.rec-block p { margin: 4px 0; font-size: 12px; color: #606266; line-height: 1.5; }
+@media (max-width: 720px) { .rec-grid { grid-template-columns: 1fr; } }
 .metric { background: #fff; border-radius: 8px; padding: 16px; display: flex; flex-direction: column; gap: 4px; }
 .metric.muted { opacity: 0.6; }
 .metric span { color: #606266; font-size: 13px; }

@@ -22,6 +22,14 @@ export const commentApi = {
     return http.post('/comments/sync', {})
   },
 
+  batch(payload) {
+    return http.post('/comments/batch', payload, { timeout: 600000 })
+  },
+
+  convertToLead(id, payload = {}) {
+    return http.post(`/comments/${id}/convert-to-lead`, payload)
+  },
+
   // 回复评论
   reply(id, text) {
     return http.post(`/comments/${id}/reply`, { text })

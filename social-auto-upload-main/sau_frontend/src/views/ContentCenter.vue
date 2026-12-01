@@ -32,6 +32,8 @@ import PublishCalendar from './PublishCalendar.vue'
 import ContentPack from './ContentPack.vue'
 import AIContent from './AIContent.vue'
 import Review from './Review.vue'
+import TopicLibrary from './content/TopicLibrary.vue'
+import KnowledgeBase from './content/KnowledgeBase.vue'
 import { useUserStore } from '@/stores/user'
 
 const route = useRoute()
@@ -44,7 +46,9 @@ const viewDefinitions = [
   { value: 'calendar', label: '日历', permissions: ['publish.execute'] },
   { value: 'pack', label: 'AI 内容包', permissions: ['content.edit'] },
   { value: 'ai', label: 'AI 文案', permissions: ['content.edit'] },
-  { value: 'review', label: '审核', permissions: ['review.decide'] }
+  { value: 'review', label: '审核', permissions: ['review.decide'] },
+  { value: 'topics', label: '选题库', permissions: ['content.edit'] },
+  { value: 'knowledge', label: '知识库', permissions: ['content.edit'] }
 ]
 const views = computed(() => viewDefinitions.filter(item => userStore.canAny(...item.permissions)))
 
@@ -54,7 +58,9 @@ const components = {
   calendar: PublishCalendar,
   pack: ContentPack,
   ai: AIContent,
-  review: Review
+  review: Review,
+  topics: TopicLibrary,
+  knowledge: KnowledgeBase
 }
 
 const currentComponent = computed(() => components[activeView.value] || ContentLibrary)

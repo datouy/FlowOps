@@ -404,6 +404,17 @@ def _template_content(platform, industry, fields, profile):
 
 
 
+
+
+def _knowledge_context() -> str:
+    """Return the brand knowledge block for prompt injection (safe no-op on failure)."""
+    try:
+        import p1_growth
+        return p1_growth.knowledge_context_text()
+    except Exception:
+        return ""
+
+
 def generate_content_with_ai(data: dict, caller: str = "") -> dict:
     platform = (data.get("platform") or "小红书").strip()
     industry = _industry(data)
@@ -424,6 +435,7 @@ def generate_content_with_ai(data: dict, caller: str = "") -> dict:
     prompt = (
         "你是一名" + profile["role"] + "。请生成一条" + platform + "发布用的文案。\n"
         + "\n".join(context) + "\n"
+        + (_knowledge_context() + "\n" if _knowledge_context() else "")
         + "行业重点：" + profile["focus"] + "\n"
         + "平台要求：" + guide + "\n\n"
         + "禁忌：" + profile["taboo"] + "；不要使用\u201c最低价\u201d\u201c保证\u201d等绝对化表述。\n"
@@ -525,6 +537,7 @@ def generate_pack(data: dict, progress_cb=None, caller: str = "") -> dict:
     prompt = (
         "你是" + profile["role"] + "。请围绕以下信息，一次生成 6 个平台的内容。\n"
         + "\n".join(context) + "\n\n"
+        + (_knowledge_context() + "\n" if _knowledge_context() else "")
         + "行业重点：" + profile["focus"] + "\n"
         + "平台要求：\n" + guides + "\n\n"
         + "禁忌：" + profile["taboo"] + "；不要使用绝对化用语。\n"

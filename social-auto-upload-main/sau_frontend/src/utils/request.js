@@ -80,7 +80,7 @@ export function refreshSession() {
 // 请求拦截器
 request.interceptors.request.use(
   (config) => {
-    // 可选访问令牌（后端设置 YUNCE_ACCESS_TOKEN 时生效）
+    // 已登录成员的会话令牌。
     Object.assign(config.headers, authHeaders())
     const token = localStorage.getItem('token')
     if (token) {

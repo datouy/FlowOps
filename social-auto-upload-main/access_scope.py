@@ -221,6 +221,10 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
         "/api/v2/console",
     ), (runtime_config.PERM_MESSAGE_OPERATE,)),
 
+    # P0 collaboration surfaces: lead ownership and the shared work queue.
+    (_ALL_METHODS, ("/api/v2/leads",), (runtime_config.PERM_MESSAGE_OPERATE,)),
+    (_ALL_METHODS, ("/api/v2/workspace",), _TASK_OPERATORS),
+
     # 审核决定与专用审核 DTO。
     (_ALL_METHODS, ("/review",), (runtime_config.PERM_REVIEW_DECIDE,)),
 

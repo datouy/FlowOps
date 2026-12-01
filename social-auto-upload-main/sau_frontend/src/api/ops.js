@@ -22,6 +22,7 @@ export const opsApi = {
   variants: (cid) => http.get(`/api/v2/contents/${cid}/variants`),
   variantSave: (cid, payload) => http.post(`/api/v2/contents/${cid}/variants`, payload),
   contentSubmit: (cid, payload) => http.post(`/api/v2/contents/${cid}/submit`, payload),
+  postsBulk: (payload) => http.post('/api/v2/posts/bulk', payload),
   cockpit: () => http.get('/api/v2/dashboard/cockpit'),
   scheduleMove: (payload) => http.post('/api/v2/schedule/move', payload),
   scheduleWeek: () => http.get('/schedule/week'),
@@ -33,4 +34,19 @@ export const opsApi = {
   roiPush: () => http.post('/api/v2/roi/push', {}),
   webhooksSubscribe: (payload) => http.post('/api/v2/webhooks/subscribe', payload),
   webhooksEmit: (payload) => http.post('/api/v2/webhooks/emit', payload),
+}
+
+export const workspaceApi = {
+  members: () => http.get('/api/v2/workspace/members'),
+  leads: (params = {}) => http.get('/api/v2/leads/workbench', params),
+  leadHistory: (id) => http.get(`/api/v2/leads/${id}/history`),
+  setFollowUp: (id, payload) => http.put(`/api/v2/leads/${id}/follow-up`, payload),
+  completeFollowUp: (id, payload = {}) => http.post(`/api/v2/leads/${id}/complete-follow-up`, payload),
+  setLeadStage: (id, payload) => http.post(`/api/v2/leads/${id}/stage`, payload),
+  workItems: (params = {}) => http.get('/api/v2/workspace/items', params),
+  claim: (id) => http.post(`/api/v2/workspace/items/${id}/claim`, {}),
+  assign: (id, payload) => http.post(`/api/v2/workspace/items/${id}/assign`, payload),
+  snooze: (id, payload) => http.post(`/api/v2/workspace/items/${id}/snooze`, payload),
+  complete: (id, payload = {}) => http.post(`/api/v2/workspace/items/${id}/complete`, payload),
+  reopen: (id) => http.post(`/api/v2/workspace/items/${id}/reopen`, {}),
 }

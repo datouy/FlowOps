@@ -145,8 +145,8 @@
         <strong>云策内容运营台</strong>
         <p v-if="mfaRequired">请输入认证器中的 6 位动态验证码。</p>
         <p v-else-if="passwordGateMode">输入访问密码后进入工作台。</p>
-        <p v-else-if="loginMode === 'password'">使用管理员分配的个人账号登录。</p>
-        <p v-else>输入管理员提供的访问令牌，或直接打开邀请链接。</p>
+        <p v-else-if="authConfig.personalAuthEnabled">使用管理员分配的个人账号登录。</p>
+        <p v-else>正在检查本机工作台连接。</p>
       </div>
     </div>
     <template v-if="mfaRequired">
@@ -174,7 +174,7 @@
         @keyup.enter="submitPasswordGate"
       />
     </template>
-    <template v-else-if="loginMode === 'password'">
+    <template v-else-if="authConfig.personalAuthEnabled">
       <label class="access-label" for="login-username">用户名</label>
       <el-input
         id="login-username"
@@ -195,16 +195,10 @@
       />
     </template>
     <template v-else>
-      <label class="access-label" for="access-token">访问令牌</label>
-      <el-input
-        id="access-token"
-        v-model="tokenInput"
-        type="password"
-        show-password
-        clearable
-        placeholder="访问令牌"
-        @keyup.enter="submitToken"
-      />
+      <div class="access-connection-error">
+        <strong>工作台暂时无法连接</strong>
+        <p>{{ accessError || '请确认本机后端服务已经启动，然后重试。' }}</p>
+      </div>
     </template>
     <template #footer>
       <div class="access-actions">
@@ -216,18 +210,11 @@
           返回账号登录
         </el-button>
         <el-button
-          v-else-if="!passwordGateMode && authConfig.personalAuthEnabled && authConfig.tokenFallbackEnabled"
-          text
-          @click="toggleLoginMode"
-        >
-          {{ loginMode === 'password' ? '使用访问令牌' : '使用个人账号' }}
-        </el-button>
-        <el-button
           type="primary"
           :loading="checking"
-          @click="mfaRequired ? submitMfaLogin() : passwordGateMode ? submitPasswordGate() : loginMode === 'password' ? submitPasswordLogin() : submitToken()"
+          @click="mfaRequired ? submitMfaLogin() : passwordGateMode ? submitPasswordGate() : authConfig.personalAuthEnabled ? submitPasswordLogin() : verifyAccess()"
         >
-          {{ mfaRequired ? '验证并进入' : '进入工作台' }}
+          {{ mfaRequired ? '验证并进入' : (passwordGateMode || authConfig.personalAuthEnabled) ? '进入工作台' : '重试连接' }}
         </el-button>
       </div>
     </template>
@@ -277,7 +264,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { getAccessToken, setAccessToken } from '@/config'
+import { setAccessToken } from '@/config'
 import { http, rememberRefreshToken, setRefreshToken } from '@/utils/request'
 import { userApi } from '@/api/user'
 import { useUserStore } from '@/stores/user'
@@ -307,7 +294,6 @@ const paletteOpen = ref(false)
 const isMobile = ref(typeof window !== 'undefined' && window.matchMedia('(max-width: 900px)').matches)
 const accessReady = ref(false)
 const accessDialog = ref(false)
-const tokenInput = ref(getAccessToken())
 const usernameInput = ref('')
 const passwordInput = ref('')
 const mfaRequired = ref(false)
@@ -317,10 +303,9 @@ const mfaUserLabel = ref('')
 const newPasswordInput = ref('')
 const confirmPasswordInput = ref('')
 const passwordDialog = ref(false)
-const loginMode = ref('password')
+const accessError = ref('')
 const authConfig = ref({
   personalAuthEnabled: false,
-  tokenFallbackEnabled: true,
   passwordGateEnabled: false,
   passwordMinLength: 12
 })
@@ -377,6 +362,7 @@ function openComposer() {
 
 async function verifyAccess() {
   try {
+    accessError.value = ''
     await http.get('/auth/check', null, { silent: true, timeout: 8000 })
     const response = await http.get('/api/v2/session', null, { silent: true, timeout: 8000 })
     const identity = response.data || {}
@@ -391,10 +377,11 @@ async function verifyAccess() {
     accessDialog.value = false
     passwordDialog.value = false
     return true
-  } catch {
+  } catch (error) {
     userStore.reset()
     accessReady.value = false
     accessDialog.value = true
+    accessError.value = error?.message || '无法连接本机后端，请确认服务已启动'
     mfaRequired.value = false
     mfaChallengeToken.value = ''
     mfaCode.value = ''
@@ -410,15 +397,9 @@ async function loadAuthConfig() {
     authConfig.value = {
       ...authConfig.value,
       personalAuthEnabled: false,
-      tokenFallbackEnabled: true,
       passwordGateEnabled: false
     }
   }
-  loginMode.value = authConfig.value.personalAuthEnabled ? 'password' : 'token'
-}
-
-function toggleLoginMode() {
-  loginMode.value = loginMode.value === 'password' ? 'token' : 'password'
 }
 
 async function submitPasswordGate() {
@@ -460,7 +441,6 @@ async function submitPasswordLogin() {
     }
     setAccessToken(response.data?.token || '')
     rememberRefreshToken(response.data)
-    tokenInput.value = response.data?.token || ''
     const ok = await verifyAccess()
     if (!ok) ElMessage.error('登录状态校验失败')
   } catch {
@@ -502,19 +482,6 @@ function backToPasswordLogin() {
   mfaCode.value = ''
 }
 
-async function submitToken() {
-  const token = String(tokenInput.value || '').trim()
-  if (!token || checking.value) return
-  checking.value = true
-  setAccessToken(token)
-  try {
-    const ok = await verifyAccess()
-    if (!ok) ElMessage.error('访问令牌不正确')
-  } finally {
-    checking.value = false
-  }
-}
-
 async function submitPasswordChange() {
   const newPassword = String(newPasswordInput.value || '')
   const minimum = Number(authConfig.value.passwordMinLength || 12)
@@ -533,7 +500,6 @@ async function submitPasswordChange() {
       newPassword
     })
     setAccessToken('')
-    tokenInput.value = ''
     passwordInput.value = ''
     newPasswordInput.value = ''
     confirmPasswordInput.value = ''
@@ -541,7 +507,6 @@ async function submitPasswordChange() {
     passwordDialog.value = false
     accessReady.value = false
     accessDialog.value = true
-    loginMode.value = 'password'
     ElMessage.success('密码已修改，请重新登录')
   } finally {
     checking.value = false
@@ -556,7 +521,6 @@ async function logout() {
   }
   setAccessToken('')
   setRefreshToken('')
-  tokenInput.value = ''
   passwordInput.value = ''
   userStore.reset()
   accessReady.value = false
@@ -564,7 +528,6 @@ async function logout() {
   mfaRequired.value = false
   mfaChallengeToken.value = ''
   mfaCode.value = ''
-  loginMode.value = authConfig.value.personalAuthEnabled ? 'password' : 'token'
 }
 
 function handleAuthExpired() {
@@ -1016,6 +979,26 @@ body,
 
 .access-label:not(:first-of-type) {
   margin-top: 16px;
+}
+
+.access-connection-error {
+  padding: 14px 16px;
+  border: 1px solid $border-lighter;
+  border-radius: 10px;
+  background: $bg-color-raised;
+}
+
+.access-connection-error strong {
+  color: $text-primary;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.access-connection-error p {
+  margin-top: 6px;
+  color: $text-secondary;
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 .access-actions {

@@ -1,7 +1,16 @@
 <template>
   <div class="insights-page">
     <header class="page-heading">
-      <div class="page-heading__copy"><h1>洞察</h1></div>
+      <div class="page-heading__copy">
+        <h1>洞察</h1>
+        <p v-if="activeView === 'leads'">线索成本、成交归因与每日推送</p>
+      </div>
+      <div v-if="activeView === 'leads'" class="page-heading__actions">
+        <el-button :loading="roiRefreshing" @click="refreshRoi">刷新</el-button>
+        <el-button @click="exportRoi('csv')">导出 CSV</el-button>
+        <el-button @click="exportRoi('xlsx')">导出 XLSX</el-button>
+        <el-button type="primary" :loading="roiPushing" @click="pushRoi">推送日报</el-button>
+      </div>
     </header>
 
     <nav class="view-switch" aria-label="洞察视图">
@@ -13,13 +22,16 @@
       >{{ item.label }}</button>
     </nav>
 
-    <component :is="currentComponent" :key="activeView" embedded />
+    <component ref="currentViewRef" :is="currentComponent" :key="activeView" embedded />
   </div>
 </template>
 
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { API_BASE, withToken } from '@/config'
+import { opsApi } from '@/api/ops'
 import WeeklyReport from './WeeklyReport.vue'
 import PublishRecords from './PublishRecords.vue'
 import Roi from './Roi.vue'
@@ -33,6 +45,9 @@ const views = [
 ]
 const components = { overview: WeeklyReport, works: PublishRecords, leads: Roi }
 const activeView = ref('overview')
+const currentViewRef = ref(null)
+const roiRefreshing = ref(false)
+const roiPushing = ref(false)
 const currentComponent = computed(() => components[activeView.value] || WeeklyReport)
 
 function normalizeView(value) {
@@ -41,6 +56,34 @@ function normalizeView(value) {
 
 function setView(value) {
   router.push({ path: '/insights', query: { ...route.query, view: value } })
+}
+
+async function refreshRoi() {
+  if (roiRefreshing.value) return
+  roiRefreshing.value = true
+  try {
+    await currentViewRef.value?.load?.()
+  } finally {
+    roiRefreshing.value = false
+  }
+}
+
+function exportRoi(format) {
+  const url = withToken(API_BASE + opsApi.roiExport(format))
+  window.open(url, '_blank', 'noopener')
+}
+
+async function pushRoi() {
+  if (roiPushing.value) return
+  roiPushing.value = true
+  try {
+    const response = await opsApi.roiPush()
+    ElMessage.success(response.data?.pushed ? 'ROI 日报已推送' : '推送通道未配置，已记录审计')
+  } catch (error) {
+    ElMessage.error(`ROI 日报推送失败：${error?.message || error}`)
+  } finally {
+    roiPushing.value = false
+  }
 }
 
 watch(() => route.query.view, value => {

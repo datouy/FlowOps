@@ -1,0 +1,83 @@
+name: 问题反馈 / Bug report
+description: 报告可以复现的安装、界面或任务问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先删除 Cookie、手机号、微信号、客户姓名、聊天正文、访问令牌和其他敏感信息。
+
+  - type: input
+    id: version
+    attributes:
+      label: 云策版本
+      description: 例如 v0.1.0 便携包，或具体 Git commit。
+      placeholder: v0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: 启动方式
+      options:
+        - Windows 便携包
+        - 源码启动
+        - Docker / 服务器部署
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 系统与浏览器
+      description: Windows 版本、Chrome/Chromium 版本、Python/Node 版本（如使用源码）。
+      placeholder: Windows 11 24H2, Chrome 156
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请给出从启动到出现问题的完整步骤。
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 看到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 请附脱敏后的错误提示或截图。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志
+      description: 可附 app/logs 中的相关片段。请确认没有 Cookie、令牌和客户隐私。
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已删除或打码所有账号凭据、客户信息和访问令牌。
+          required: true
+        - label: 我已搜索现有 Issue，确认不是完全相同的已知问题。
+          required: true

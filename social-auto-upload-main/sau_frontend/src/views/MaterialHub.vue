@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h1>素材搜索</h1>
-        <p class="subtitle">关键词 → 各平台图片 / 视频，统一筛选、一键入库</p>
+        <p class="subtitle">未登录可搜公开图片索引；登录后自动抓取平台实时结果</p>
       </div>
     </div>
 
@@ -28,7 +28,7 @@
           <el-checkbox v-for="p in platformList" :key="p.key" :value="p.key" :disabled="!p.supported">
             {{ p.name }}
             <el-tag v-if="!p.supported" size="small" type="info" effect="plain">不可搜</el-tag>
-            <el-tag v-else-if="p.has_account === false" size="small" type="danger" effect="plain">未登录</el-tag>
+            <el-tag v-else-if="p.has_account === false" size="small" type="info" effect="plain">公开可搜</el-tag>
           </el-checkbox>
         </el-checkbox-group>
 
@@ -299,16 +299,6 @@ async function doSearch() {
   }
   if (!platforms.value.length && !mediaTypes.value.length) {
     ElMessage.warning('至少选一个平台和一个格式')
-    return
-  }
-  const noAccount = platforms.value.filter((key) => {
-    const found = platformList.value.find((p) => p.key === key)
-    return found && found.has_account === false
-  })
-  if (noAccount.length === platforms.value.length && noAccount.length > 0) {
-    ElMessage.warning(
-      `选中的平台都没登录（${noAccount.map(platformLabel).join('、')}），先去「账号登录」扫码，未登录是搜不出东西的`
-    )
     return
   }
   searching.value = true

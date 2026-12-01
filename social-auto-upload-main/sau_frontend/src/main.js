@@ -2,7 +2,6 @@ import { createApp } from 'vue'
 import App from './App.vue'
 import router from './router'
 import pinia from './stores'
-import { ensureAccessToken } from './config'
 import 'element-plus/es/components/message-box/style/css'
 import 'element-plus/es/components/message/style/css'
 import './styles/index.scss'
@@ -19,8 +18,6 @@ const app = createApp(App)
 //
 // 如果某个图标是运行时动态渲染的（:is="变量"），在这里按需补注册。
 
-ensureAccessToken().finally(() => {
-  app.use(router)
-  app.use(pinia)
-  app.mount('#app')
-})
+app.use(router)
+app.use(pinia)
+app.mount('#app')

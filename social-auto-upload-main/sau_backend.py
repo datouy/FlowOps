@@ -165,6 +165,10 @@ import material_hub
 material_hub.register(app)
 import p0p1_ops
 p0p1_ops.register(app)
+import p0_workspace
+p0_workspace.register(app)
+import p1_growth
+p1_growth.register(app)
 import user_auth
 user_auth.register(app)
 import task_jobs
@@ -1100,6 +1104,8 @@ def api_v2_accounts():
     # 多人协作：只返回令牌范围内的账号。汇总数字也按过滤后的集合统计，
     # 否则运营能看到"全公司 30 个号"这种范围外的元信息。
     accounts = access_scope.filter_accounts(store.list(pid))
+    if not accounts and runtime_config.DEMO_MODE:
+        accounts = _demo_accounts(pid)
     for item in accounts:
         item["errorKind"] = _account_error_kind(item)
     _apply_account_capabilities(accounts)
@@ -1114,6 +1120,37 @@ def api_v2_accounts():
             "statusText": {str(key): value for key, value in STATUS_TEXT.items()},
         },
     }), 200
+
+
+def _demo_accounts(platform_id: int | None = None) -> list[dict]:
+    """Structured sample accounts used only when the inbox has no real account."""
+    names = {
+        3: "云策旅行社·抖音",
+        1: "云策旅行社·小红书",
+        2: "云策旅行社·视频号",
+    }
+    accounts = []
+    for offset, (pid, name) in enumerate(names.items(), start=1):
+        if platform_id is not None and int(pid) != int(platform_id):
+            continue
+        accounts.append({
+            "id": 990000 + offset,
+            "type": pid,
+            "name": name,
+            "nickname": name,
+            "avatar": "",
+            "status": 1,
+            "statusText": "演示账号",
+            "failReason": "内置演示数据，不代表真实平台登录状态",
+            "lastCheckAt": "",
+            "failStreak": 0,
+            "identity": {"masked": "demo", "bound": False},
+            "cookie": {"name": "", "exists": False, "sessionGroup": "demo"},
+            "platform": {"type": pid, "label": PLATFORM_META[pid]["name"]},
+            "automation": {"paused": False, "pauseUntil": ""},
+            "isDemo": True,
+        })
+    return accounts
 
 
 def _scoped_account_stats(accounts: list[dict]) -> dict:
@@ -3317,6 +3354,10 @@ def comments_list():
     platform = request.args.get('platform') or ''
     account = request.args.get('account') or ''
     source_id = request.args.get('source_id') or ''
+    keyword = str(request.args.get('q') or request.args.get('keyword') or '').strip()
+    intent_level = str(request.args.get('intent_level') or '').strip()
+    risk_level = str(request.args.get('risk_level') or '').strip()
+    processing_status = str(request.args.get('processing_status') or '').strip()
     page, page_size, offset = page_args(default_size=50, max_size=200)
 
     # 评论表用 (platform, account) 标识所属账号，与私信侧一致，
@@ -3339,6 +3380,19 @@ def comments_list():
     if source_id:
         sql += " AND source_id=?"
         args.append(source_id)
+    if keyword:
+        like = f"%{keyword}%"
+        sql += " AND (content LIKE ? OR author LIKE ? OR source_title LIKE ?)"
+        args.extend([like, like, like])
+    if intent_level:
+        sql += " AND COALESCE(intent_level,'low')=?"
+        args.append(intent_level)
+    if risk_level:
+        sql += " AND COALESCE(risk_level,'normal')=?"
+        args.append(risk_level)
+    if processing_status:
+        sql += " AND COALESCE(processing_status,'pending')=?"
+        args.append(processing_status)
     try:
         with _comment_conn() as conn:
             total = int(conn.execute("SELECT COUNT(*) FROM (" + sql + ") q", args).fetchone()[0] or 0)
@@ -3346,6 +3400,10 @@ def comments_list():
             rows = [dict(row) for row in conn.execute(
                 page_sql, [*args, page_size, offset]
             ).fetchall()]
+            import p0_workspace
+
+            p0_workspace.annotate_comment_rows(conn, rows)
+            conn.commit()
     except Exception as exc:
         logger.warning("读取评论列表失败: {}", exc)
         return jsonify({'code': 500, 'msg': f"读取评论列表失败：{str(exc)[:200]}"}), 500

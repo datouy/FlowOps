@@ -36,11 +36,36 @@
           style="max-width: 260px"
           @keyup.enter="loadComments"
         />
+        <el-select v-model="filters.intent_level" clearable placeholder="商机识别" @change="loadComments">
+          <el-option label="高意向" value="high" />
+          <el-option label="普通咨询" value="medium" />
+          <el-option label="一般互动" value="low" />
+        </el-select>
+        <el-select v-model="filters.risk_level" clearable placeholder="风险识别" @change="loadComments">
+          <el-option label="负面评论" value="negative" />
+          <el-option label="正常" value="normal" />
+        </el-select>
+        <el-select v-model="filters.processing_status" clearable placeholder="处理状态" @change="loadComments">
+          <el-option label="未处理" value="pending" />
+          <el-option label="已回复" value="replied" />
+          <el-option label="已处理" value="handled" />
+          <el-option label="已转线索" value="converted" />
+        </el-select>
         <el-button @click="loadComments">查询</el-button>
         <el-button v-if="embedded" type="primary" :loading="syncing" @click="runSync">同步</el-button>
       </div>
 
-      <el-table :data="comments" v-loading="loading" style="width: 100%" stripe>
+      <div v-if="selectedIds.length" class="batch-bar">
+        <span>已选择 <strong>{{ selectedIds.length }}</strong> 条评论</span>
+        <el-button size="small" type="primary" plain @click="openBatchReply">批量回复</el-button>
+        <el-button size="small" @click="batchAction('like', { liked: true })">批量点赞</el-button>
+        <el-button size="small" @click="batchAction('mark_handled')">标记已处理</el-button>
+        <el-button size="small" type="success" plain @click="batchAction('convert_to_lead')">转为线索</el-button>
+        <el-button size="small" text @click="clearSelection">取消选择</el-button>
+      </div>
+
+      <el-table ref="commentTable" :data="comments" v-loading="loading" style="width: 100%" stripe row-key="id" @selection-change="handleSelectionChange">
+        <el-table-column type="selection" width="44" />
         <el-table-column label="平台" width="88">
           <template #default="s">
             <el-tag size="small" effect="plain">{{ s.row.platform || '—' }}</el-tag>
@@ -54,6 +79,13 @@
         <el-table-column label="评论内容" min-width="240">
           <template #default="s">
             <div class="comment-content">{{ s.row.content || '—' }}</div>
+            <div class="insight-row">
+              <el-tag size="small" :type="commentIntentTone(s.row.intent_level)" effect="plain">
+                {{ commentIntentText(s.row.intent_level) }}
+              </el-tag>
+              <el-tag v-if="s.row.risk_level === 'negative'" size="small" type="danger" effect="dark">负面风险</el-tag>
+              <span v-if="s.row.classification_reason" class="insight-reason">{{ s.row.classification_reason }}</span>
+            </div>
             <div v-if="s.row.reply_text" class="comment-replied">
               已回复：{{ s.row.reply_text }}
             </div>
@@ -67,15 +99,24 @@
         </el-table-column>
         <el-table-column label="状态" width="130">
           <template #default="s">
-            <el-tag v-if="s.row.pinned" size="small" type="warning" effect="dark">已置顶</el-tag>
-            <el-tag v-else-if="s.row.liked" size="small" type="success" effect="plain">已点赞</el-tag>
+            <el-tag v-if="s.row.processing_status === 'converted'" size="small" type="success" effect="dark">已转线索</el-tag>
+            <el-tag v-else-if="s.row.processing_status === 'handled'" size="small" type="success" effect="plain">已处理</el-tag>
             <el-tag v-else-if="s.row.replied_at" size="small" type="info" effect="plain">已回复</el-tag>
             <span v-else class="muted">未处理</span>
+            <div v-if="s.row.pinned" class="status-sub">已置顶</div>
+            <div v-else-if="s.row.liked" class="status-sub">已点赞</div>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="230" fixed="right">
+        <el-table-column label="操作" width="280" fixed="right">
           <template #default="s">
             <el-button link type="primary" size="small" @click="openReply(s.row)">回复</el-button>
+            <el-button
+              v-if="s.row.processing_status !== 'converted'"
+              link
+              type="success"
+              size="small"
+              @click="convertComment(s.row)"
+            >转线索</el-button>
             <el-button
               link
               :type="s.row.liked ? 'success' : 'default'"
@@ -122,6 +163,22 @@
         <el-button type="primary" :loading="replying" @click="submitReply">发送回复</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="batchReplyDialog" title="批量回复评论" width="560px">
+      <p class="dialog-hint">将向已选择的 {{ selectedIds.length }} 条评论发送同一段回复。可使用 {author} 称呼评论作者。</p>
+      <el-input
+        v-model="batchReplyText"
+        type="textarea"
+        :rows="5"
+        maxlength="500"
+        show-word-limit
+        placeholder="例如：{author} 你好，已私信你详细资料，请注意查看。"
+      />
+      <template #footer>
+        <el-button @click="batchReplyDialog = false">取消</el-button>
+        <el-button type="primary" :loading="batchReplying" @click="submitBatchReply">发送并更新状态</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -133,6 +190,8 @@ import { commentApi } from '@/api/comment'
 import { waitForTask } from '@/api/task'
 
 const comments = ref([])
+const commentTable = ref(null)
+const selectedIds = ref([])
 const capabilities = ref([])
 const loading = ref(false)
 const syncing = ref(false)
@@ -143,13 +202,19 @@ const commentPagination = ref({ page: 1, page_size: 50, total: 0, pages: 0, has_
 const filters = ref({
   platform: '',
   account: '',
-  keyword: ''
+  keyword: '',
+  intent_level: '',
+  risk_level: '',
+  processing_status: '',
 })
 
 const replyDialog = ref(false)
 const replyTarget = ref(null)
 const replyText = ref('')
 const replying = ref(false)
+const batchReplyDialog = ref(false)
+const batchReplyText = ref('')
+const batchReplying = ref(false)
 
 const platforms = computed(() => {
   const names = new Set()
@@ -172,19 +237,16 @@ async function loadComments() {
     const params = {}
     if (filters.value.platform) params.platform = filters.value.platform
     if (filters.value.account) params.account = filters.value.account
+    if (filters.value.keyword.trim()) params.q = filters.value.keyword.trim()
+    if (filters.value.intent_level) params.intent_level = filters.value.intent_level
+    if (filters.value.risk_level) params.risk_level = filters.value.risk_level
+    if (filters.value.processing_status) params.processing_status = filters.value.processing_status
     params.page = 1
     params.page_size = commentPagination.value.page_size || 50
     const res = await commentApi.list(params)
     const data = res.data || {}
-    let items = data.items || []
-    const keyword = filters.value.keyword.trim()
-    if (keyword) {
-      items = items.filter(item =>
-        (item.content || '').includes(keyword) ||
-        (item.author || '').includes(keyword)
-      )
-    }
-    comments.value = items
+    comments.value = data.items || []
+    selectedIds.value = []
     commentPagination.value = data.pagination || commentPagination.value
     if (Array.isArray(data.capabilities)) {
       capabilities.value = data.capabilities
@@ -206,6 +268,10 @@ async function loadMoreComments() {
     }
     if (filters.value.platform) params.platform = filters.value.platform
     if (filters.value.account) params.account = filters.value.account
+    if (filters.value.keyword.trim()) params.q = filters.value.keyword.trim()
+    if (filters.value.intent_level) params.intent_level = filters.value.intent_level
+    if (filters.value.risk_level) params.risk_level = filters.value.risk_level
+    if (filters.value.processing_status) params.processing_status = filters.value.processing_status
     const res = await commentApi.list(params)
     const data = res.data || {}
     const known = new Set(comments.value.map(item => item.id))
@@ -271,6 +337,85 @@ async function submitReply() {
   }
 }
 
+function handleSelectionChange(rows) {
+  selectedIds.value = rows.map(row => row.id)
+}
+
+function clearSelection() {
+  selectedIds.value = []
+  commentTable.value?.clearSelection()
+}
+
+function openBatchReply() {
+  batchReplyText.value = ''
+  batchReplyDialog.value = true
+}
+
+async function submitBatchReply() {
+  const text = batchReplyText.value.trim()
+  if (!text) {
+    ElMessage.warning('批量回复内容不能为空')
+    return
+  }
+  batchReplying.value = true
+  try {
+    const response = await commentApi.batch({ ids: selectedIds.value, action: 'reply', text })
+    ElMessage.success(response.msg || '批量回复已完成')
+    batchReplyDialog.value = false
+    await loadComments()
+  } catch (error) {
+    ElMessage.error(error.message || '批量回复失败')
+  } finally {
+    batchReplying.value = false
+  }
+}
+
+async function batchAction(action, payload = {}) {
+  if (!selectedIds.value.length) return
+  const labels = { like: '批量点赞', mark_handled: '标记已处理', convert_to_lead: '转为线索' }
+  try {
+    await ElMessageBox.confirm(`确定对已选择的 ${selectedIds.value.length} 条评论执行“${labels[action] || action}”吗？`, labels[action] || '批量操作', {
+      confirmButtonText: '执行',
+      cancelButtonText: '取消',
+    })
+  } catch (error) {
+    return
+  }
+  try {
+    const response = await commentApi.batch({ ids: selectedIds.value, action, ...payload })
+    ElMessage.success(response.msg || '批量操作已完成')
+    await loadComments()
+  } catch (error) {
+    ElMessage.error(error.message || '批量操作失败')
+  }
+}
+
+async function convertComment(row) {
+  try {
+    await ElMessageBox.confirm('将创建客户线索，并默认安排 2 小时内跟进。', '评论转线索', {
+      confirmButtonText: '转为线索',
+      cancelButtonText: '取消',
+    })
+  } catch (error) {
+    return
+  }
+  try {
+    const response = await commentApi.convertToLead(row.id, {})
+    ElMessage.success(response.msg || '已转为线索')
+    await loadComments()
+  } catch (error) {
+    ElMessage.error(error.message || '评论转线索失败')
+  }
+}
+
+function commentIntentText(level) {
+  return ({ high: '高意向商机', medium: '普通咨询', low: '一般互动' })[level] || '待识别'
+}
+
+function commentIntentTone(level) {
+  return ({ high: 'danger', medium: 'warning', low: 'info' })[level] || 'info'
+}
+
 async function toggleLike(row) {
   try {
     await commentApi.like(row.id, !row.liked)
@@ -327,7 +472,13 @@ onMounted(async () => {
 .head-actions { display: flex; align-items: center; gap: 8px; }
 .panel-card { border-radius: 8px; }
 .filter-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.batch-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; padding: 10px 12px; border: 1px solid #d9ecff; border-radius: 7px; background: #f4f9ff; color: #606266; font-size: 13px; }
+.batch-bar strong { color: #409eff; }
 .comment-content { line-height: 1.5; word-break: break-word; }
+.insight-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 5px; }
+.insight-reason { color: #909399; font-size: 11px; }
+.status-sub { margin-top: 3px; color: #909399; font-size: 11px; }
+.dialog-hint { margin-bottom: 12px; color: #909399; font-size: 13px; line-height: 1.6; }
 .comment-replied {
   margin-top: 4px; font-size: 12px; color: #67c23a;
   background: #f0f9eb; padding: 3px 6px; border-radius: 4px;

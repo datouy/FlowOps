@@ -393,7 +393,15 @@
       <el-table-column prop="error" label="失败原因" min-width="160" show-overflow-tooltip />
     </el-table>
 
-    <el-table v-if="view === 'jobs'" :data="jobs" row-key="id" border stripe size="small" @expand-change="onExpandJob">
+    <div v-if="view === 'jobs' && selectedJobIds.length" class="job-bulk-bar">
+      <span>已选择 <strong>{{ selectedJobIds.length }}</strong> 个任务</span>
+      <el-button size="small" @click="batchJobAction('retry')">批量重试失败项</el-button>
+      <el-button size="small" type="warning" @click="batchJobAction('cancel')">批量取消</el-button>
+      <el-button size="small" @click="batchJobAction('drafts')">批量发布草稿</el-button>
+      <el-button size="small" text @click="clearJobSelection">取消选择</el-button>
+    </div>
+    <el-table v-if="view === 'jobs'" ref="jobTable" :data="jobs" row-key="id" border stripe size="small" @expand-change="onExpandJob" @selection-change="handleJobSelection">
+      <el-table-column type="selection" width="42" />
       <el-table-column type="expand">
         <template #default="s">
           <div class="job-items">
@@ -584,6 +592,8 @@ const view = ref('overview')
 const accountStore = useAccountStore()
 const hasNoAccounts = computed(() => !accountStore.accounts.length)
 const jobs = ref([])
+const jobTable = ref(null)
+const selectedJobIds = ref([])
 const jobPage = ref(1)
 const jobPagination = ref({ page: 1, page_size: 50, total: 0, pages: 0, has_next: false })
 const unmatched = ref([])
@@ -951,6 +961,43 @@ async function refreshJob(jobId) {
   await loadAll()
 }
 
+function handleJobSelection(rows) {
+  selectedJobIds.value = rows.map(row => row.id)
+}
+
+function clearJobSelection() {
+  selectedJobIds.value = []
+  jobTable.value?.clearSelection()
+}
+
+async function batchJobAction(action) {
+  const labels = { retry: '重试失败子任务', cancel: '取消未开始任务', drafts: '发布草稿子任务' }
+  try {
+    await ElMessageBox.confirm(
+      `确定对已选择的 ${selectedJobIds.value.length} 个任务执行“${labels[action]}”吗？`,
+      labels[action],
+      { confirmButtonText: '执行', cancelButtonText: '取消', type: action === 'cancel' ? 'warning' : 'info' },
+    )
+  } catch (error) {
+    return
+  }
+  const suffixes = { retry: 'retry-failed', cancel: 'cancel', drafts: 'publish-drafts' }
+  let ok = 0
+  const errors = []
+  for (const jobId of selectedJobIds.value) {
+    try {
+      await http.post(`/publish/jobs/${jobId}/${suffixes[action]}`)
+      ok += 1
+    } catch (error) {
+      errors.push(`#${jobId}：${error.message || '失败'}`)
+    }
+  }
+  if (ok) ElMessage.success(`已完成 ${ok}/${selectedJobIds.value.length} 个任务`)
+  if (errors.length) ElMessage.warning(errors.slice(0, 3).join('；'))
+  clearJobSelection()
+  await loadAll()
+}
+
 async function cancelJob(row) {
   try {
     await http.post(`/publish/jobs/${row.id}/cancel`)
@@ -1233,6 +1280,8 @@ onUnmounted(stopBackgroundPolling)
 .topic-tag { margin-right: 4px; }
 .expand-stats { padding: 10px 28px 14px; }
 .job-items { padding: 6px 14px 10px; }
+.job-bulk-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; padding: 10px 12px; color: #606266; border: 1px solid #d9ecff; border-radius: 7px; background: #f4f9ff; font-size: 13px; }
+.job-bulk-bar strong { color: #409eff; }
 .job-items-hint { font-size: 12px; color: #909399; margin-bottom: 6px; }
 .delete-error { color: #f56c6c; font-size: 11px; line-height: 1.4; margin-top: 4px; }
 .muted-action { color: #c0c4cc; }

@@ -13,6 +13,12 @@
       title="显示已排期的定时发布任务（在发布中心开启「定时发布」后自动出现在这里）。拖拽卡片到其他日期即可改期，撞车会自动告警。" />
     <el-alert v-if="moveConflict" type="warning" :closable="false" style="margin-bottom:14px"
       :title="'改期撞车：' + moveConflict" />
+    <div v-if="selectedIds.length" class="calendar-bulk-bar">
+      <span>已选择 <strong>{{ selectedIds.length }}</strong> 条排期</span>
+      <el-button size="small" type="primary" @click="openBatchMove">批量改期</el-button>
+      <el-button size="small" type="danger" plain @click="cancelSelected">批量取消</el-button>
+      <el-button size="small" text @click="selectedIds = []">取消选择</el-button>
+    </div>
     <el-card v-if="suggest.platforms.length" shadow="never" style="margin-bottom:14px">
       <template #header><span>智能排期建议</span></template>
       <div class="suggest-grid">
@@ -36,7 +42,10 @@
           <div v-if="byDate[day.date] && byDate[day.date].length" class="event-list">
             <div v-for="ev in byDate[day.date]" :key="ev.job_id + ev.scheduled_at" class="event"
                  draggable="true" @dragstart="onDrag(ev)"
-                 :class="{ done: ['success','draft'].includes(ev.status), failed: ['failed','withdrawn'].includes(ev.status) }">
+                 :class="{ done: ['success','draft'].includes(ev.status), failed: ['failed','withdrawn'].includes(ev.status), selected: selectedIds.includes(ev.id) }">
+              <label class="ev-select" @click.stop>
+                <input type="checkbox" :checked="selectedIds.includes(ev.id)" @change="toggleSelected(ev)" />
+              </label>
               <div class="ev-time">{{ ev.scheduled_at.slice(11) }}</div>
               <div class="ev-title">{{ ev.title }}</div>
               <div v-if="ev.account" class="ev-account">{{ accountShort(ev.account) }}</div>
@@ -53,20 +62,34 @@
     <div v-if="scheduledItems.length === 0" class="hint">
       <el-empty description="当前没有排期的定时发布任务。去发布中心上传素材并开启「定时发布」即可。" />
     </div>
+    <el-dialog v-model="batchMoveVisible" title="批量改期" width="430px">
+      <p class="batch-dialog-copy">将选中的 {{ selectedIds.length }} 条排期移到同一时间。</p>
+      <el-date-picker v-model="batchMoveAt" type="datetime" value-format="YYYY-MM-DD HH:mm:ss" placeholder="选择新的发布时间" />
+      <template #footer>
+        <el-button @click="batchMoveVisible = false">取消</el-button>
+        <el-button type="primary" :loading="batchMoving" @click="submitBatchMove">确认改期</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 defineProps({ embedded: Boolean })
 import { ref, computed } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { opsApi } from '@/api/ops'
 import { useLivePolling } from '@/composables/useLivePolling'
+import { http } from '@/utils/request'
 
 const loading = ref(false)
 const movingId = ref(null)
 const scheduledItems = ref([])
 const suggest = ref({ platforms: [], conflicts: [] })
 const weekOffset = ref(0)
+const selectedIds = ref([])
+const batchMoveVisible = ref(false)
+const batchMoveAt = ref('')
+const batchMoving = ref(false)
 
 const platformNames = {1:'小红书',2:'视频号',3:'抖音',4:'快手',5:'微博',6:'百家号',7:'虎扑',8:'YouTube',9:'TikTok',10:'支付宝生活号'}
 const platformTags = {1:'info',2:'warning',3:'danger',4:'success',5:'danger',6:'primary',7:'warning',8:'danger',9:'info',10:'success'}
@@ -134,6 +157,66 @@ async function loadAll() {
 const dragEv = ref(null)
 const moveConflict = ref('')
 function onDrag(ev) { dragEv.value = ev }
+
+function toggleSelected(ev) {
+  if (!ev.id) return
+  selectedIds.value = selectedIds.value.includes(ev.id)
+    ? selectedIds.value.filter(id => id !== ev.id)
+    : [...selectedIds.value, ev.id]
+}
+
+function openBatchMove() {
+  const base = String(scheduledItems.value.find(ev => ev.id === selectedIds.value[0])?.scheduled_at || '')
+  batchMoveAt.value = base || ''
+  batchMoveVisible.value = true
+}
+
+async function submitBatchMove() {
+  if (!batchMoveAt.value) {
+    ElMessage.warning('请选择新的发布时间')
+    return
+  }
+  batchMoving.value = true
+  let ok = 0
+  const errors = []
+  for (const scheduledId of selectedIds.value) {
+    try {
+      await opsApi.scheduleMove({ scheduledId, scheduledAt: batchMoveAt.value })
+      ok += 1
+    } catch (error) {
+      errors.push(error.message || `排期 #${scheduledId}`)
+    }
+  }
+  if (ok) ElMessage.success(`已改期 ${ok}/${selectedIds.value.length} 条`)
+  if (errors.length) ElMessage.warning(errors.slice(0, 3).join('；'))
+  selectedIds.value = []
+  batchMoveVisible.value = false
+  batchMoving.value = false
+  await loadAll()
+}
+
+async function cancelSelected() {
+  try {
+    await ElMessageBox.confirm(`确定取消已选择的 ${selectedIds.value.length} 条排期吗？未开始任务将不再发布。`, '批量取消', {
+      confirmButtonText: '取消任务', cancelButtonText: '返回', type: 'warning',
+    })
+  } catch (error) {
+    return
+  }
+  const jobIds = [...new Set(scheduledItems.value.filter(ev => selectedIds.value.includes(ev.id)).map(ev => ev.job_id))]
+  let ok = 0
+  for (const jobId of jobIds) {
+    try {
+      await http.post(`/publish/jobs/${jobId}/cancel`)
+      ok += 1
+    } catch (error) {
+      console.warn('取消排期任务失败', jobId, error)
+    }
+  }
+  ElMessage.success(`已取消 ${ok}/${jobIds.length} 个发布任务`)
+  selectedIds.value = []
+  await loadAll()
+}
 async function onDrop(date) {
   if (!dragEv.value) return
   const ev = dragEv.value
@@ -166,6 +249,8 @@ loadAll()
 .publish-calendar { padding: 8px 4px; }
 .cal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
 .cal-actions { display: flex; gap: 8px; }
+.calendar-bulk-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; padding: 10px 12px; color: #606266; border: 1px solid #d9ecff; border-radius: 7px; background: #f4f9ff; font-size: 13px; }
+.calendar-bulk-bar strong { color: #409eff; }
 .week-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; }
 .suggest-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .suggest-item { background: #f5f7fa; border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 4px; }
@@ -175,7 +260,10 @@ loadAll()
 .day-title { background: #f5f7fa; padding: 8px 10px; display: flex; justify-content: space-between; font-size: 13px; }
 .day-cell.today .day-title { background: #ecf5ff; color: #409eff; font-weight: 600; }
 .day-body { padding: 6px; flex: 1; overflow-y: auto; }
-.event { background: #f4f8ff; border-left: 3px solid #409eff; border-radius: 4px; padding: 6px; margin-bottom: 6px; font-size: 12px; }
+.event { position: relative; background: #f4f8ff; border-left: 3px solid #409eff; border-radius: 4px; padding: 6px; margin-bottom: 6px; font-size: 12px; }
+.event.selected { box-shadow: 0 0 0 2px #409eff; }
+.ev-select { position: absolute; top: 5px; right: 6px; display: flex; }
+.ev-select input { cursor: pointer; }
 .event.done { border-left-color: #67c23a; background: #f0f9eb; }
 .event.failed { border-left-color: #f56c6c; background: #fef0f0; }
 .ev-time { font-weight: 700; color: #409eff; }
@@ -185,4 +273,5 @@ loadAll()
 .ev-account { color: #67c23a; font-size: 11px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty-day { color: #c0c4cc; text-align: center; padding-top: 30px; }
 .hint { margin-top: 16px; }
+.batch-dialog-copy { margin-bottom: 12px; color: #909399; font-size: 13px; }
 </style>

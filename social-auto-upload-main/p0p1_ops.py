@@ -504,15 +504,48 @@ def register(app):
                 limit = max(1, min(int(request.args.get("limit", 100)), 200))
             except (TypeError, ValueError):
                 limit = 100
+            try:
+                page = max(1, int(request.args.get("page", 1)))
+            except (TypeError, ValueError):
+                page = 1
+            try:
+                page_size = max(1, min(int(request.args.get("page_size", limit)), 200))
+            except (TypeError, ValueError):
+                page_size = limit
+            keyword = str(request.args.get("q") or "").strip()
+            status_filter = str(request.args.get("status") or "all").strip()
+            platform_filter = str(request.args.get("platform") or "").strip().lower()
             with connect(db, timeout=15) as c:
                 _ensure_post_schema(c)
-                ids = [int(row[0]) for row in c.execute(
-                    "SELECT id FROM contents ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()]
+                sql = "SELECT DISTINCT c.id FROM contents c"
+                args: list = []
+                if platform_filter:
+                    sql += " JOIN content_variants v ON v.content_id=c.id"
+                sql += " WHERE 1=1"
+                if keyword:
+                    like = f"%{keyword}%"
+                    sql += " AND (c.title LIKE ? OR c.body LIKE ? OR EXISTS (SELECT 1 FROM content_variants sv WHERE sv.content_id=c.id AND (sv.title LIKE ? OR sv.body LIKE ?)))"
+                    args.extend([like, like, like, like])
+                if platform_filter:
+                    sql += " AND LOWER(v.platform)=?"
+                    args.append(platform_filter)
+                sql += " ORDER BY COALESCE(c.updated_at, c.created_at) DESC, c.id DESC"
+                ids = [int(row[0]) for row in c.execute(sql, args).fetchall()]
             items = [item for item in (_post_payload(cid) for cid in ids) if item]
             items = [item for item in items if _content_visible(int(item["id"]))]
-            return jsonify({"code": 200, "msg": None, "data": {"items": items, "total": len(items)}}), 200
+            if status_filter and status_filter != "all":
+                items = [item for item in items if item.get("status") == status_filter]
+            total = len(items)
+            offset = (page - 1) * page_size
+            page_items = items[offset:offset + page_size]
+            pages = max(1, (total + page_size - 1) // page_size)
+            return jsonify({"code": 200, "msg": None, "data": {
+                "items": page_items, "total": total,
+                "pagination": {
+                    "page": page, "page_size": page_size, "total": total,
+                    "pages": pages, "has_next": page < pages,
+                },
+            }}), 200
 
         payload = request.get_json(silent=True) or {}
         title = str(payload.get("title") or "").strip()
@@ -583,6 +616,257 @@ def register(app):
     @app.route('/api/v2/posts/<int:cid>/submit', methods=['POST'])
     def post_submit(cid: int):
         return content_submit(cid)
+
+    def _copy_content(cid: int) -> int:
+        from db_utils import connect
+        from conf import BASE_DIR
+
+        db = Path(BASE_DIR / "db" / "database.db")
+        actor = access_scope.current_actor("local-admin")
+        with connect(db, timeout=15) as c:
+            _ensure_post_schema(c)
+            row = c.execute("SELECT * FROM contents WHERE id=?", (cid,)).fetchone()
+            if row is None:
+                raise ValueError(f"内容 #{cid} 不存在")
+            content = dict(row)
+            title = str(content.get("title") or "未命名内容")
+            suffix = "（副本）"
+            cur = c.execute(
+                "INSERT INTO contents(title,body,files,created_by,review_required,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                (title + suffix, str(content.get("body") or ""),
+                 str(content.get("files") or "[]"), actor,
+                 int(content.get("review_required") or 0)),
+            )
+            new_id = int(cur.lastrowid)
+            variants = c.execute(
+                "SELECT * FROM content_variants WHERE content_id=?", (cid,)
+            ).fetchall()
+            for variant in variants:
+                item = dict(variant)
+                c.execute(
+                    "INSERT INTO content_variants(content_id,platform,title,body,tags,status,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,'draft',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                    (new_id, item.get("platform") or "", item.get("title") or "",
+                     item.get("body") or "", item.get("tags") or ""),
+                )
+        _audit("content.copy", str(new_id), f"source={cid}")
+        return new_id
+
+    def _bulk_enqueue(cid: int, payload: dict) -> dict:
+        import publish_jobs
+        from db_utils import connect
+        from conf import BASE_DIR
+
+        db = Path(BASE_DIR / "db" / "database.db")
+        account_map = payload.get("accounts") or {}
+        if not isinstance(account_map, dict):
+            account_map = {}
+        target_platforms = payload.get("platforms") or []
+        if isinstance(target_platforms, str):
+            target_platforms = [target_platforms]
+        target_platforms = [str(item).strip().lower() for item in target_platforms if str(item).strip()]
+        scheduled_at = str(payload.get("scheduledAt") or "").strip()
+        overrides = payload.get("variants") or {}
+        if not isinstance(overrides, dict):
+            overrides = {}
+        with connect(db, timeout=15) as c:
+            _ensure_post_schema(c)
+            content_row = c.execute("SELECT * FROM contents WHERE id=?", (cid,)).fetchone()
+            if content_row is None:
+                raise ValueError(f"内容 #{cid} 不存在")
+            content = dict(content_row)
+            existing_platforms = {
+                str(row[0]).lower() for row in c.execute(
+                    "SELECT platform FROM content_variants WHERE content_id=?", (cid,)
+                ).fetchall()
+            }
+            primary = c.execute(
+                "SELECT * FROM content_variants WHERE content_id=? ORDER BY id LIMIT 1", (cid,)
+            ).fetchone()
+            primary = dict(primary) if primary else {}
+            for platform in target_platforms:
+                if platform in existing_platforms:
+                    continue
+                c.execute(
+                    "INSERT INTO content_variants(content_id,platform,title,body,tags,status,updated_at) "
+                    "VALUES (?,?,?,?,?,'draft',CURRENT_TIMESTAMP)",
+                    (cid, platform, primary.get("title") or content.get("title") or "",
+                     primary.get("body") or content.get("body") or "",
+                     primary.get("tags") or ""),
+                )
+            variants = [dict(row) for row in c.execute(
+                "SELECT * FROM content_variants WHERE content_id=? ORDER BY id", (cid,)
+            ).fetchall()]
+        if _content_has_active_jobs(cid):
+            raise ValueError("已有审核中或待发布任务")
+        if not variants:
+            raise ValueError("内容没有可发布平台版本")
+        review_required = _effective_review_required(
+            content.get("review_required", 1)
+        )
+        selected = [v for v in variants if not target_platforms or str(v.get("platform")).lower() in target_platforms]
+        if not selected:
+            raise ValueError("所选平台没有内容版本")
+        for variant in selected:
+            plat = str(variant.get("platform") or "").lower()
+            if not account_map.get(plat):
+                raise ValueError(f"{plat or '目标平台'} 尚未选择账号")
+            outside = access_scope.out_of_scope_account_refs(account_map.get(plat) or [])
+            if outside:
+                raise ValueError(f"{plat} 账号不在当前身份范围：{', '.join(outside[:3])}")
+        files = _json_value(content.get("files"), [])
+        content_type = _infer_content_type(files)
+        jobs = []
+        for variant in selected:
+            plat = str(variant.get("platform") or "").lower()
+            ptype = PLATFORM_TYPE_BY_KEY.get(plat, 3)
+            override = overrides.get(plat) if isinstance(overrides, dict) else {}
+            override = override if isinstance(override, dict) else {}
+            raw_tags = override.get("tags", variant.get("tags") or [])
+            tags = _normalize_tags(_json_value(raw_tags, []) if isinstance(raw_tags, str) else raw_tags)
+            title = str(override.get("title") or variant.get("title") or content.get("title") or "")
+            body = str(override.get("body") or variant.get("body") or content.get("body") or "")
+            extra = {"desc": body, "contentType": content_type, "contentId": cid}
+            if scheduled_at:
+                extra.update({"enableTimer": True, "scheduledAt": scheduled_at})
+            job_id = publish_jobs.enqueue_job(
+                ptype, title, tags, files if isinstance(files, list) else [],
+                account_map.get(plat) or [], extra, review_required=review_required,
+            )
+            with publish_jobs.get_conn() as job_conn:
+                _ensure_jobs_content_link(job_conn)
+                job_conn.execute("UPDATE jobs SET content_id=? WHERE id=?", (cid, int(job_id)))
+            with connect(db, timeout=15) as c:
+                _ensure_post_schema(c)
+                c.execute(
+                    "UPDATE content_variants SET status=?,scheduled_at=?,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE content_id=? AND platform=?",
+                    ("pending_review" if review_required else ("scheduled" if scheduled_at else "pending"),
+                     scheduled_at, cid, variant.get("platform")),
+                )
+            jobs.append({"platform": plat, "jobId": int(job_id)})
+        _audit("content.bulk_submit", str(cid),
+               f"jobs={','.join(str(item['jobId']) for item in jobs)}")
+        return {"contentId": cid, "jobs": jobs, "reviewRequired": bool(review_required)}
+
+    def _reschedule_content(cid: int, scheduled_at: str) -> int:
+        import publish_jobs
+        changed = 0
+        new_at = scheduled_at
+        with publish_jobs.get_conn() as c:
+            _ensure_jobs_content_link(c)
+            jobs = [dict(row) for row in c.execute(
+                "SELECT id,extra,status FROM jobs WHERE content_id=? "
+                "AND status IN ('pending','scheduled','pending_review','processing')", (cid,)
+            ).fetchall()]
+            for job in jobs:
+                try:
+                    extra = json.loads(str(job.get("extra") or "{}"))
+                except (TypeError, ValueError):
+                    extra = {}
+                extra.update({"enableTimer": True, "scheduledAt": new_at})
+                c.execute(
+                    "UPDATE jobs SET extra=?,status=CASE WHEN status='pending_review' "
+                    "THEN 'pending_review' ELSE 'scheduled' END,finished_at=NULL WHERE id=?",
+                    (json.dumps(extra, ensure_ascii=False), int(job["id"])),
+                )
+                cur = c.execute(
+                    "UPDATE scheduled_items SET scheduled_at=?,status='pending',updated_at=CURRENT_TIMESTAMP "
+                    "WHERE job_id=? AND status IN ('pending','scheduled','cancelled')",
+                    (new_at, int(job["id"])),
+                )
+                try:
+                    cur2 = c.execute(
+                        "UPDATE publish_items SET scheduled_at=?,status=CASE WHEN status='pending' "
+                        "THEN 'scheduled' ELSE status END "
+                        "WHERE job_id=? AND status IN ('pending','scheduled','cancelled')",
+                        (new_at, int(job["id"])),
+                    )
+                    changed += max(cur.rowcount or 0, cur2.rowcount or 0)
+                except Exception:
+                    changed += max(cur.rowcount or 0, 0)
+        from db_utils import connect
+        from conf import BASE_DIR
+        with connect(Path(BASE_DIR / "db" / "database.db"), timeout=15) as c:
+            c.execute("UPDATE content_variants SET scheduled_at=?,updated_at=CURRENT_TIMESTAMP WHERE content_id=?",
+                      (new_at, cid))
+        return changed
+
+    @app.route('/api/v2/posts/bulk', methods=['POST'])
+    def posts_bulk():
+        denied = access_scope.require_permission(runtime_config.PERM_CONTENT_EDIT)
+        if denied is not None:
+            return denied
+        import publish_jobs
+        from datetime import datetime, timedelta
+
+        data = request.get_json(silent=True) or {}
+        ids = []
+        for value in data.get("ids") or []:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        ids = list(dict.fromkeys(ids))[:100]
+        action = str(data.get("action") or "").strip()
+        if not ids:
+            return jsonify({"code": 400, "msg": "请选择内容", "data": None}), 400
+        if action not in {"copy", "schedule", "reschedule", "cancel", "retry", "clone_schedule"}:
+            return jsonify({"code": 400, "msg": "不支持的批量操作", "data": None}), 400
+        for cid in ids:
+            if not _content_visible(cid):
+                return access_scope.forbidden(f"无权操作内容 #{cid}")
+        results = []
+        failed = []
+        base_at = str(data.get("scheduledAt") or "").strip()
+        try:
+            interval = max(0, min(int(data.get("intervalMinutes") or 0), 1440))
+        except (TypeError, ValueError):
+            interval = 0
+        for index, cid in enumerate(ids):
+            try:
+                payload = dict(data)
+                if base_at and interval:
+                    moment = datetime.strptime(base_at[:16].replace("T", " "), "%Y-%m-%d %H:%M")
+                    payload["scheduledAt"] = (moment + timedelta(minutes=interval * index)).strftime("%Y-%m-%d %H:%M:%S")
+                if action == "copy":
+                    result = {"contentId": cid, "newContentId": _copy_content(cid)}
+                elif action in {"schedule", "clone_schedule"}:
+                    target_id = _copy_content(cid) if action == "clone_schedule" else cid
+                    result = _bulk_enqueue(target_id, payload)
+                    result["sourceContentId"] = cid
+                elif action == "reschedule":
+                    if not base_at:
+                        raise ValueError("缺少新的排期时间")
+                    changed = _reschedule_content(cid, payload["scheduledAt"])
+                    if not changed:
+                        raise ValueError("没有可改期的待发布任务")
+                    result = {"contentId": cid, "scheduledItems": changed}
+                elif action == "cancel":
+                    with publish_jobs.get_conn() as c:
+                        job_ids = [int(row[0]) for row in c.execute(
+                            "SELECT id FROM jobs WHERE content_id=? AND status IN "
+                            "('pending','running','pending_review','scheduled','paused')", (cid,)
+                        ).fetchall()]
+                    cancelled = [publish_jobs.cancel_job(job_id) for job_id in job_ids]
+                    result = {"contentId": cid, "cancelledJobs": len(cancelled)}
+                else:
+                    with publish_jobs.get_conn() as c:
+                        job_ids = [int(row[0]) for row in c.execute(
+                            "SELECT id FROM jobs WHERE content_id=? AND status IN ('failed','partial_success')", (cid,)
+                        ).fetchall()]
+                    retried = 0
+                    for job_id in job_ids:
+                        retried += int(publish_jobs.retry_failed_items(job_id).get("retried") or 0)
+                    result = {"contentId": cid, "retriedItems": retried}
+                results.append(result)
+                _audit(f"content.bulk_{action}", str(cid), json.dumps(result, ensure_ascii=False))
+            except Exception as exc:
+                failed.append({"contentId": cid, "msg": str(exc)[:300]})
+        return jsonify({"code": 200, "msg": f"已完成 {len(results)}/{len(ids)} 条", "data": {
+            "succeeded": len(results), "failed": len(failed), "results": results, "errors": failed,
+        }}), 200
 
     @app.route('/api/v2/contents/<int:cid>/variants', methods=['GET', 'POST'])
     def content_variants(cid: int):

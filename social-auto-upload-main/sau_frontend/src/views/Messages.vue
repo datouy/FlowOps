@@ -145,6 +145,9 @@
                     <el-tag size="small" :type="segmentTagType(item.segment)" effect="light">{{ item.segment_label }}</el-tag>
                     <el-tag size="small" :type="intentTagType(item.intent)" effect="light">{{ intentText(item.intent) }}</el-tag>
                     <el-tag v-if="item.needs_reply" size="small" type="danger" effect="dark">未回复</el-tag>
+                    <el-tag v-if="item.follow_up_queue && item.follow_up_queue !== 'none'" size="small" :type="['overdue'].includes(item.follow_up_queue) ? 'danger' : 'info'" effect="plain">
+                      跟进 {{ item.follow_up_label }}
+                    </el-tag>
                   </div>
                   <div class="conversation-preview">
                     <span v-if="item.last_direction === 'outbound'" class="reply-mark">我：</span>
@@ -175,6 +178,9 @@
                       <el-tag size="small" :type="segmentTagType(currentContact.segment)">{{ currentContact.segment_label }}</el-tag>
                       <el-tag size="small" :type="intentTagType(currentContact.intent)">{{ intentText(currentContact.intent) }}</el-tag>
                       <el-tag v-if="currentContact.needs_reply" size="small" type="danger" effect="dark">未回复</el-tag>
+                      <el-tag v-if="currentContact.follow_up_queue && currentContact.follow_up_queue !== 'none'" size="small" :type="currentContact.follow_up_queue === 'overdue' ? 'danger' : 'info'" effect="plain">
+                        跟进 {{ currentContact.follow_up_label }}
+                      </el-tag>
                     </div>
                     <div class="chat-sub">ID：{{ currentContact.external_user_id || '未获取' }} · {{ currentContact.platform }} · {{ currentContact.contact_type_label || '私聊' }} · {{ currentContact.stage_label }}</div>
                   </div>
@@ -570,6 +576,10 @@
         </el-card>
       </el-tab-pane>
 
+      <el-tab-pane label="跟进工作台" name="followup">
+        <LeadWorkbench />
+      </el-tab-pane>
+
       <el-tab-pane label="客户线索" name="leads">
         <el-card shadow="never">
           <template #header>
@@ -808,6 +818,7 @@ import {
   segmentTagType, shortTime,
 } from '@/utils/dm-format'
 import { useLivePolling } from '@/composables/useLivePolling'
+import LeadWorkbench from './leads/LeadWorkbench.vue'
 
 const props = defineProps({ embedded: Boolean })
 
@@ -828,7 +839,7 @@ const stageMap = {
 }
 const tokens = ['{greeting}', '{nickname}', '{origin}', '{travelers}', '{travel_date}', '{company}', '{budget}', '{platform}', '{segment}']
 
-const activeTab = ref('inbox')
+const activeTab = ref(route.query.tab === 'followup' ? 'followup' : 'inbox')
 const analytics = ref({})
 const settings = ref({ enabled: 0 })
 const aiStatus = ref({ configured: false, model: '', base_url: '' })

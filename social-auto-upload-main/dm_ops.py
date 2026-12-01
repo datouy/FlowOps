@@ -19,6 +19,7 @@ from pathlib import Path
 from flask import Blueprint, Response, jsonify, request
 
 from conf import BASE_DIR
+import access_scope
 import ai_content
 import ops_schema
 import runtime_config
@@ -49,6 +50,11 @@ VIDEO_REPLY_SUFFIXES = {".mp4", ".mov", ".m4v"}
 ACCOUNT_PLATFORM_NAMES = {
     1: "小红书", 2: "视频号", 3: "抖音", 4: "快手", 5: "微博", 6: "百家号",
 }
+DEMO_ACCOUNT_PAIRS = (
+    ("抖音", "云策旅行社·抖音"),
+    ("小红书", "云策旅行社·小红书"),
+    ("视频号", "云策旅行社·视频号"),
+)
 
 SEGMENTS = {"general": "通用", "new": "新客户", "interested": "意向客户", "existing": "老客户", "unknown": "未分类"}
 STAGES = {
@@ -113,19 +119,21 @@ def get_conn():
 def active_account_pairs() -> list[tuple[str, str]]:
     """Return platform/account pairs that are currently logged in."""
     if not ACCOUNT_DB.is_file():
-        return []
+        return list(DEMO_ACCOUNT_PAIRS) if runtime_config.DEMO_MODE else []
     try:
         with connect(ACCOUNT_DB, timeout=10) as c:
             rows = c.execute(
                 "SELECT type, userName FROM user_info WHERE status=1"
             ).fetchall()
     except Exception:
-        return []
+        return list(DEMO_ACCOUNT_PAIRS) if runtime_config.DEMO_MODE else []
     pairs = {
         (ACCOUNT_PLATFORM_NAMES.get(int(row["type"]), ""), str(row["userName"] or "").strip())
         for row in rows
     }
     result = sorted((platform, account) for platform, account in pairs if platform and account)
+    if not result and runtime_config.DEMO_MODE:
+        return list(DEMO_ACCOUNT_PAIRS)
     try:
         import access_scope
         # 多人协作：私信会话、统计、导出都基于这里的账号对，
@@ -622,6 +630,54 @@ def _migrate_reply_status_indexes(c):
     c.execute("""CREATE INDEX IF NOT EXISTS idx_dm_reply_logs_status_contact
         ON dm_reply_logs(status, contact_id)""")
 
+
+def _migrate_p0_workspace(c):
+    """P0 lead ownership, reminders and append-only stage history."""
+    for name, ddl in (
+        ("owner_user_id", "INTEGER DEFAULT 0"),
+        ("owner_name", "TEXT DEFAULT ''"),
+        ("next_follow_up_at", "DATETIME"),
+        ("follow_up_status", "TEXT DEFAULT 'none'"),
+        ("last_follow_up_at", "DATETIME"),
+    ):
+        _ensure_column(c, "dm_contacts", name, ddl)
+    c.execute("""CREATE TABLE IF NOT EXISTS lead_stage_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        contact_id INTEGER NOT NULL,
+        from_stage TEXT DEFAULT '',
+        to_stage TEXT NOT NULL,
+        note TEXT DEFAULT '',
+        actor_name TEXT DEFAULT '',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS lead_follow_ups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        contact_id INTEGER NOT NULL,
+        owner_user_id INTEGER DEFAULT 0,
+        owner_name TEXT DEFAULT '',
+        due_at DATETIME,
+        status TEXT DEFAULT 'pending',
+        note TEXT DEFAULT '',
+        completed_at DATETIME,
+        created_by TEXT DEFAULT '',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_lead_follow_due ON dm_contacts(follow_up_status,next_follow_up_at)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_lead_owner ON dm_contacts(owner_user_id,owner_name)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_lead_stage_history_contact ON lead_stage_history(contact_id,created_at)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_lead_followups_contact ON lead_follow_ups(contact_id,created_at)")
+
+
+def _record_stage_change(c, contact_id: int, from_stage: str, to_stage: str,
+                         note: str = "", actor_name: str = "system") -> None:
+    if str(from_stage or "") == str(to_stage or ""):
+        return
+    c.execute(
+        "INSERT INTO lead_stage_history(contact_id,from_stage,to_stage,note,actor_name,created_at) "
+        "VALUES (?,?,?,?,?,?)",
+        (int(contact_id), str(from_stage or ""), str(to_stage or ""),
+         _clean(note, 500), _clean(actor_name, 80) or "system", _now()),
+    )
+
 def init_db():
     with get_conn() as c:
         apply_migrations(c, "dm_ops", {
@@ -642,6 +698,7 @@ def init_db():
             15: _separate_legacy_clock_fields,
             16: _migrate_message_order_and_delivery,
             17: _migrate_douyin_video_cover_paths,
+            18: _migrate_p0_workspace,
         })
         # account_deleted 独立于迁移版本补齐，保证旧库升级后删除账号可用
         _ensure_column(c, "dm_contacts", "account_deleted", "INTEGER DEFAULT 0")
@@ -1288,6 +1345,7 @@ def _upsert_contact(
              ingested_at, ingested_at, raw_conversation_id, conversation_type,
              conversation_short_id, peer_user_id, contact_sort_at, int(sort_order or 0)))
         _new_id = int(cur.lastrowid)
+        _record_stage_change(c, _new_id, "", stage, "消息自动识别创建线索", "system")
         # P1-5 事件：新线索落库即推 lead.created（签名推送，订阅者无则空转）
         try:
             import event_bus
@@ -1330,6 +1388,10 @@ def _upsert_contact(
          conversation_short_id or row["conversation_short_id"],
          peer_user_id or row["peer_user_id"],
          next_sort_at, next_sort_order, row["id"]))
+    _record_stage_change(
+        c, int(row["id"]), str(row["stage"] or ""), str(new_stage or ""),
+        "消息自动识别更新阶段", "system",
+    )
     return row["id"]
 
 
@@ -1591,7 +1653,8 @@ def _build_ai_reply(c, contact: dict, content: str, platform: str,
         "你是品牌私信客服。请用中文回复最后一条客户私信，60-100字。" + "\n"
         f"平台：{platform}；平台语气：{_reply_style(platform)}。\n"
         "已知客户线索：\n" + known_text + "\n"
-        "要求：先回应客户关注点；已知信息不要重复提问；只追问1-2个仍缺少的关键信息"
+        + (ai_content._knowledge_context() + "\n" if ai_content._knowledge_context() else "")
+        + "要求：先回应客户关注点；已知信息不要重复提问；只追问1-2个仍缺少的关键信息"
         "（例如人数、出发地、日期、预算或联系方式）；不要编造价格、库存、优惠、效果、"
         "资质或服务承诺；不要硬推。只输出回复正文。" + extra + "\n"
         f"对话记录：\n{history_text}\n"
@@ -2626,6 +2689,14 @@ def _decorate_contact(data: dict) -> dict:
     data["contact_type_label"] = "群聊" if data["is_group"] else "私聊"
     data["segment_label"] = SEGMENTS.get(data.get("segment"), "未分类")
     data["stage_label"] = STAGES.get(data.get("stage"), data.get("stage") or "")
+    due = _parse_datetime(data.get("next_follow_up_at"))
+    status = str(data.get("follow_up_status") or "none")
+    if due and status in ("pending", "snoozed"):
+        data["follow_up_queue"] = "overdue" if due < datetime.now() else ("today" if due.date() == datetime.now().date() else "upcoming")
+        data["follow_up_label"] = due.strftime("%m-%d %H:%M")
+    else:
+        data["follow_up_queue"] = "done" if status == "done" else "none"
+        data["follow_up_label"] = ""
     return data
 
 
@@ -3155,7 +3226,8 @@ def update_contact(cid: int):
     allowed = {
         "nickname", "segment", "stage", "source_content", "contact_info", "traveler_count",
         "origin", "travel_date", "company_name", "budget", "notes", "tags",
-        "auto_reply_enabled",
+        "auto_reply_enabled", "owner_user_id", "owner_name", "next_follow_up_at",
+        "follow_up_status", "last_follow_up_at",
     }
     with get_conn() as c:
         row = c.execute("SELECT * FROM dm_contacts WHERE id=?", (cid,)).fetchone()
@@ -3179,13 +3251,21 @@ def update_contact(cid: int):
         c.execute("""UPDATE dm_contacts SET nickname=?,segment=?,stage=?,source_content=?,
             contact_info=?,traveler_count=?,origin=?,travel_date=?,company_name=?,budget=?,
             notes=?,tags=?,
-            auto_reply_enabled=?,updated_at=? WHERE id=?""",
+            auto_reply_enabled=?,owner_user_id=?,owner_name=?,next_follow_up_at=?,
+            follow_up_status=?,updated_at=? WHERE id=?""",
             (_clean(merged.get("nickname"), 80), merged["segment"], merged["stage"],
              _clean(merged.get("source_content"), 500), _clean(merged.get("contact_info"), 120),
              travelers, _clean(merged.get("origin"), 80), _clean(merged.get("travel_date"), 80),
              _clean(merged.get("company_name"), 80), _clean(merged.get("budget"), 80),
              _clean(merged.get("notes"), 2000), _clean(merged.get("tags"), 500),
-             1 if merged.get("auto_reply_enabled") in (True, 1, "1", "true") else 0, _now(), cid))
+             1 if merged.get("auto_reply_enabled") in (True, 1, "1", "true") else 0,
+             int(merged.get("owner_user_id") or 0), _clean(merged.get("owner_name"), 80),
+             str(merged.get("next_follow_up_at") or "") or None,
+             str(merged.get("follow_up_status") or "none"), _now(), cid))
+        _record_stage_change(
+            c, cid, str(row["stage"] or ""), str(merged["stage"] or ""),
+            _clean(data.get("stage_note"), 500), access_scope.current_actor("system"),
+        )
     return jsonify({"code": 200, "msg": "ok"})
 
 
@@ -3236,6 +3316,10 @@ def _prepare_manual_reply(
             AND direction='inbound' AND status='new'""", (_now(), cid))
         if contact.get("stage") in ("new", "engaged", "qualified"):
             c.execute("UPDATE dm_contacts SET stage='contacted',updated_at=? WHERE id=?", (_now(), cid))
+            _record_stage_change(
+                c, cid, str(contact.get("stage") or ""), "contacted",
+                "已发送跟进回复", access_scope.current_actor("system"),
+            )
     return int(out_id)
 
 
