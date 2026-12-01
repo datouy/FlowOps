@@ -518,8 +518,7 @@ const handleDelete = (material) => {
 
 // 获取预览URL
 const getPreviewUrl = (filePath) => {
-  const filename = filePath.split('/').pop()
-  return materialApi.getMaterialPreviewUrl(filename)
+  return materialApi.getMaterialPreviewUrl(filePath)
 }
 
 // 下载文件

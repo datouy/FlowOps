@@ -21,11 +21,11 @@ export const materialApi = {
   
   // 下载素材
   downloadMaterial: (filePath) => {
-    return withToken(`${API_BASE}/download/${filePath}`)
+    return withToken(`${API_BASE}/download/${encodeURIComponent(filePath)}`)
   },
   
   // 获取素材预览URL
-  getMaterialPreviewUrl: (filename) => {
-    return withToken(`${API_BASE}/getFile?filename=${filename}`)
+  getMaterialPreviewUrl: (filePath) => {
+    return withToken(`${API_BASE}/getFile?filename=${encodeURIComponent(filePath)}`)
   }
 }

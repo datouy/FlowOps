@@ -2063,28 +2063,58 @@ def upload_file():
     except Exception as e:
         return jsonify({"code":500,"msg": str(e),"data":None}), 500
 
+def _material_roots():
+    return (
+        (Path(BASE_DIR) / "videoFile").resolve(),
+        (Path(BASE_DIR) / "uploadFile" / "hub").resolve(),
+    )
+
+
+def _resolve_material_file(raw_path: str, *, require_file: bool = True):
+    """Resolve a material path inside the two roots used by the web app."""
+    raw = str(raw_path or "").strip().replace("\\", "/")
+    if not raw:
+        return None
+
+    requested = Path(raw)
+    roots = _material_roots()
+    if requested.is_absolute():
+        target = requested.resolve()
+        for root in roots:
+            if target.is_relative_to(root) and (not require_file or target.is_file()):
+                return root, target
+        return None
+
+    for root in roots:
+        target = (root / requested).resolve()
+        if target.is_relative_to(root) and (not require_file or target.is_file()):
+            return root, target
+    return None
+
+
 @app.route('/getFile', methods=['GET'])
 def get_file():
-    # 获取 filename 参数
-    filename = request.args.get('filename')
-
+    filename = request.args.get('filename') or request.args.get('path')
     if not filename:
         return jsonify({"code": 400, "msg": "filename is required", "data": None}), 400
-
-    # 防止路径穿越攻击
-    if '..' in filename or filename.startswith('/'):
-        return jsonify({"code": 400, "msg": "Invalid filename", "data": None}), 400
-    if Path(filename).suffix.lower() not in MEDIA_SUFFIXES:
+    if Path(str(filename).replace("\\", "/")).suffix.lower() not in MEDIA_SUFFIXES:
         return jsonify({"code": 400, "msg": "仅允许预览图片或视频", "data": None}), 400
 
-    # 拼接完整路径
-    file_path = str(Path(BASE_DIR / "videoFile"))
-
-    # 返回文件
-    response = send_from_directory(file_path, filename)
+    resolved = _resolve_material_file(filename)
+    if not resolved:
+        return jsonify({"code": 404, "msg": "File not found", "data": None}), 404
+    root, target = resolved
+    try:
+        response = send_from_directory(
+            str(root),
+            target.relative_to(root).as_posix(),
+            conditional=True,
+        )
+    except NotFound:
+        return jsonify({"code": 404, "msg": "File not found", "data": None}), 404
     response.headers.setdefault(
         "Content-Disposition",
-        f'inline; filename="{secure_filename(filename)}"',
+        f'inline; filename="{secure_filename(target.name)}"',
     )
     return response
 
@@ -2093,24 +2123,24 @@ def get_file():
 def download_file(file_path):
     """下载素材（前端 materialApi.downloadMaterial 调用此路由）。
 
-    与 /getFile 一样只允许访问 videoFile 目录内的文件，
+    与 /getFile 一样只允许访问 videoFile 和 uploadFile/hub 内的文件，
     并显式拦截路径穿越，避免 ../ 读到目录外的文件。
     """
     if not file_path:
         return jsonify({"code": 400, "msg": "file path is required", "data": None}), 400
-
-    # 防止路径穿越攻击（Windows 下也要防反斜杠）
-    normalized = str(file_path).replace('\\', '/')
-    if '..' in normalized or normalized.startswith('/'):
-        return jsonify({"code": 400, "msg": "Invalid file path", "data": None}), 400
-    if Path(normalized).suffix.lower() not in MEDIA_SUFFIXES:
+    if Path(str(file_path).replace("\\", "/")).suffix.lower() not in MEDIA_SUFFIXES:
         return jsonify({"code": 400, "msg": "仅允许下载图片或视频", "data": None}), 400
 
+    resolved = _resolve_material_file(file_path)
+    if not resolved:
+        return jsonify({"code": 404, "msg": "File not found", "data": None}), 404
+    root, target = resolved
     try:
         return send_from_directory(
-            str(Path(BASE_DIR / "videoFile")),
-            normalized,
+            str(root),
+            target.relative_to(root).as_posix(),
             as_attachment=True,
+            conditional=True,
         )
     except NotFound:
         return jsonify({"code": 404, "msg": "File not found", "data": None}), 404
@@ -2452,12 +2482,15 @@ def delete_file():
             # Resolve user-controlled database paths before deleting. A stored
             # ``../`` value must never turn this endpoint into an arbitrary file
             # deletion primitive.
-            video_root = Path(BASE_DIR / "videoFile").resolve()
-            file_path = (video_root / str(record['file_path'] or '')).resolve()
-            if file_path == video_root or not file_path.is_relative_to(video_root):
+            resolved = _resolve_material_file(
+                str(record['file_path'] or ''),
+                require_file=False,
+            )
+            if not resolved:
                 return jsonify({
                     "code": 400, "msg": "非法素材路径", "data": None,
                 }), 400
+            _, file_path = resolved
             if file_path.exists():
                 try:
                     file_path.unlink()  # 删除文件
@@ -2470,6 +2503,10 @@ def delete_file():
 
             # 删除数据库记录
             cursor.execute("DELETE FROM file_records WHERE id = ?", (file_id,))
+            cursor.execute(
+                "UPDATE hub_items SET local_path = '', material_id = 0 WHERE material_id = ?",
+                (file_id,),
+            )
             conn.commit()
 
         try:
