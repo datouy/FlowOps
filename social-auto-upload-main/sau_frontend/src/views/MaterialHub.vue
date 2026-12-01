@@ -18,7 +18,8 @@
         />
         <el-button type="primary" :loading="searching" @click="doSearch">搜索</el-button>
         <el-button :loading="loadingLib" @click="loadLibrary">刷新素材库</el-button>
-        <span v-if="lastRun" class="last-run">{{ lastRun }}</span>
+        <span v-if="searching" class="last-run">正在抓取，滚到底为止，量大时可能要几分钟…</span>
+        <span v-else-if="lastRun" class="last-run">{{ lastRun }}</span>
       </div>
 
       <div class="filter-row">
@@ -37,7 +38,8 @@
         </el-checkbox-group>
 
         <span class="filter-label">数量</span>
-        <el-input-number v-model="limit" :min="1" :max="50" size="small" controls-position="right" />
+        <el-input-number v-model="limit" :min="0" :max="9999" size="small" controls-position="right" />
+        <span class="filter-hint">0 = 不设上限，滚到底</span>
       </div>
 
       <el-alert
@@ -118,7 +120,7 @@
       </el-tab-pane>
 
       <el-tab-pane name="library">
-        <template #label>素材库（{{ library.length }}）</template>
+        <template #label>素材库（{{ libraryTotal }}）</template>
 
         <div class="toolbar">
           <el-input
@@ -126,15 +128,16 @@
             placeholder="按关键词过滤"
             clearable
             style="width: 200px"
-            @input="loadLibrary"
+            @input="reloadLibrary"
           />
-          <el-select v-model="libPlatforms" multiple placeholder="全部平台" style="width: 200px" @change="loadLibrary">
+          <el-select v-model="libPlatforms" multiple placeholder="全部平台" style="width: 200px" @change="reloadLibrary">
             <el-option v-for="p in platformList" :key="p.key" :label="p.name" :value="p.key" />
           </el-select>
-          <el-select v-model="libMediaTypes" multiple placeholder="全部格式" style="width: 160px" @change="loadLibrary">
+          <el-select v-model="libMediaTypes" multiple placeholder="全部格式" style="width: 160px" @change="reloadLibrary">
             <el-option label="视频" value="video" />
             <el-option label="图片" value="image" />
           </el-select>
+          <span class="count">共 {{ libraryTotal }} 条</span>
         </div>
 
         <div v-if="!library.length" class="empty">库里还没有采集结果。</div>
@@ -172,6 +175,16 @@
             </template>
           </el-table-column>
         </el-table>
+
+        <el-pagination
+          v-if="libraryTotal > libPageSize"
+          class="lib-pager"
+          layout="total, prev, pager, next"
+          :total="libraryTotal"
+          :page-size="libPageSize"
+          :current-page="libPage"
+          @current-change="onLibPageChange"
+        />
       </el-tab-pane>
     </el-tabs>
   </div>
@@ -184,7 +197,7 @@ import { hubApi } from '@/api/hub'
 
 const tab = ref('search')
 const keyword = ref('漓江')
-const limit = ref(5)
+const limit = ref(0)
 const platforms = ref(['douyin', 'xiaohongshu'])
 const mediaTypes = ref(['video', 'image'])
 const platformList = ref([])
@@ -193,6 +206,9 @@ const loadingLib = ref(false)
 const downloading = ref(false)
 const results = ref([])
 const library = ref([])
+const libraryTotal = ref(0)
+const libPage = ref(1)
+const libPageSize = ref(50)
 const selected = ref([])
 const errors = ref({})
 const skipped = ref({})
@@ -291,14 +307,17 @@ async function doSearch() {
   try {
     const payload = { keyword: kw, platforms: platforms.value, limit: limit.value }
     if (mediaTypes.value.length) payload.mediaTypes = mediaTypes.value
+    const started = Date.now()
     const res = await hubApi.search(payload)
     const body = res.data || {}
     results.value = body.items || []
     errors.value = body.errors || {}
     skipped.value = body.skipped || {}
-    lastRun.value = `最近一次：${new Date().toLocaleTimeString()} · ${results.value.length} 条`
+    const secs = Math.round((Date.now() - started) / 1000)
+    lastRun.value = `最近一次：${new Date().toLocaleTimeString()} · ${results.value.length} 条 · ${secs}s`
     if (results.value.length) {
-      ElMessage.success(`搜到 ${results.value.length} 条`)
+      ElMessage.success(`抓到 ${results.value.length} 条（${secs}s）`)
+      libPage.value = 1
       loadLibrary()
     } else {
       ElMessage.warning('没有搜到结果，看看下面的提示')
@@ -314,17 +333,31 @@ async function doSearch() {
 async function loadLibrary() {
   loadingLib.value = true
   try {
-    const params = { limit: 200 }
+    const params = {
+      limit: libPageSize.value,
+      offset: (libPage.value - 1) * libPageSize.value
+    }
     if (libKeyword.value) params.keyword = libKeyword.value
     if (libPlatforms.value.length) params.platforms = libPlatforms.value.join(',')
     if (libMediaTypes.value.length) params.mediaTypes = libMediaTypes.value.join(',')
     const res = await hubApi.items(params)
     library.value = res.data || []
+    libraryTotal.value = Number(res.total) || library.value.length
   } catch (err) {
     ElMessage.error(`读取素材库失败：${err.message || err}`)
   } finally {
     loadingLib.value = false
   }
+}
+
+function reloadLibrary() {
+  libPage.value = 1
+  loadLibrary()
+}
+
+function onLibPageChange(page) {
+  libPage.value = page
+  loadLibrary()
 }
 
 async function downloadSelected() {
@@ -413,6 +446,14 @@ onMounted(async () => {
 .filter-label {
   color: #5c6270;
   font-size: 13px;
+}
+.filter-hint {
+  color: #9aa0aa;
+  font-size: 12px;
+}
+.lib-pager {
+  margin-top: 14px;
+  justify-content: flex-end;
 }
 .filter-group {
   display: flex;

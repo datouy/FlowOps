@@ -38,8 +38,10 @@ import conf_bootstrap  # noqa: F401 - 首次运行自动从 conf.example.py 生�
 
 import argparse
 import json
+import os
 import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -234,15 +236,11 @@ def upsert_items(items: list[dict[str, Any]]) -> int:
     return added
 
 
-def query_items(
-    *,
+def _filter_clause(
     keyword: str = "",
     platforms: list[str] | None = None,
     media_types: list[str] | None = None,
-    limit: int = 50,
-    offset: int = 0,
-) -> list[dict[str, Any]]:
-    """按关键词 / 平台 / 格式筛选。前端筛选栏直接落这三个参数。"""
+) -> tuple[str, list[Any]]:
     where, args = [], []
     if keyword:
         where.append("(keyword LIKE ? OR title LIKE ?)")
@@ -253,11 +251,33 @@ def query_items(
     if media_types:
         where.append("media_type IN (%s)" % ",".join("?" * len(media_types)))
         args += media_types
-    sql = "SELECT * FROM hub_items"
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY like_count DESC, id DESC LIMIT ? OFFSET ?"
-    args += [max(1, min(int(limit), 200)), max(0, int(offset))]
+    return ((" WHERE " + " AND ".join(where)) if where else ""), args
+
+
+def count_items(
+    *,
+    keyword: str = "",
+    platforms: list[str] | None = None,
+    media_types: list[str] | None = None,
+) -> int:
+    """筛选条件下的总数。分页要它，否则前端只能显示"当前页多少条"。"""
+    clause, args = _filter_clause(keyword, platforms, media_types)
+    with connect(DB, timeout=30) as c:
+        return int(c.execute("SELECT COUNT(1) FROM hub_items" + clause, args).fetchone()[0] or 0)
+
+
+def query_items(
+    *,
+    keyword: str = "",
+    platforms: list[str] | None = None,
+    media_types: list[str] | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """按关键词 / 平台 / 格式筛选。前端筛选栏直接落这三个参数。"""
+    clause, args = _filter_clause(keyword, platforms, media_types)
+    sql = "SELECT * FROM hub_items" + clause + " ORDER BY like_count DESC, id DESC LIMIT ? OFFSET ?"
+    args = [*args, max(1, min(int(limit), 1000)), max(0, int(offset))]
     with connect(DB, timeout=30) as c:
         rows = c.execute(sql, args).fetchall()
     out = []
@@ -555,6 +575,8 @@ BROWSER_PROBES: dict[str, dict[str, Any]] = {
         },
         "match": ("/aweme/v1/web/general/search/single/", "/aweme/v1/web/search/item/"),
         "wait_ms": 4500,
+        "scroll_wait_ms": 1500,
+        "warmup_url": "https://www.douyin.com/",
     },
     "xiaohongshu": {
         # 2026-11 起搜索接口迁到 so.xiaohongshu.com 且升到 v2；v1 保留兼容。
@@ -570,6 +592,8 @@ BROWSER_PROBES: dict[str, dict[str, Any]] = {
             "/api/sns/web/v1/search/notes",
         ),
         "wait_ms": 4500,
+        "scroll_wait_ms": 1900,
+        "warmup_url": "https://www.xiaohongshu.com/explore",
     },
     "kuaishou": {
         "url": {
@@ -579,6 +603,8 @@ BROWSER_PROBES: dict[str, dict[str, Any]] = {
         },
         "match": ("/rest/wd/photo/search", "/graphql"),
         "wait_ms": 4500,
+        "scroll_wait_ms": 1800,
+        "warmup_url": "https://www.kuaishou.com/",
     },
 }
 
@@ -627,51 +653,56 @@ def _cookie_for(platform: str) -> Path | None:
     return None
 
 
-class _FallbackHandle:
-    """独立 context 的句柄，接口与 account_browser 的 handle 对齐（new_page / close）。"""
+def _normalize_cookies(raw: Any) -> list[dict[str, Any]]:
+    """storage_state 里的 cookie 直接喂 ``add_cookies``，先把字段规范化。"""
+    out: list[dict[str, Any]] = []
+    same_site_map = {
+        "no_restriction": "None", "none": "None", "unspecified": "Lax",
+        "lax": "Lax", "strict": "Strict",
+    }
+    for c in raw or []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "")
+        domain = str(c.get("domain") or "")
+        if not name or not domain:
+            continue
+        item: dict[str, Any] = {
+            "name": name,
+            "value": str(c.get("value") or ""),
+            "domain": domain,
+            "path": str(c.get("path") or "/"),
+            "sameSite": same_site_map.get(str(c.get("sameSite") or "").lower(), "Lax"),
+        }
+        if c.get("expires") is not None:
+            item["expires"] = float(c["expires"])
+        if c.get("httpOnly") is not None:
+            item["httpOnly"] = bool(c["httpOnly"])
+        if c.get("secure") is not None:
+            item["secure"] = bool(c["secure"])
+        out.append(item)
+    return out
 
-    def __init__(self, browser: Any, context: Any):
-        self._browser = browser
-        self._context = context
 
-    def new_page(self):
-        return self._context.new_page()
-
-    def close(self) -> None:
-        for closer in (self._context.close, self._browser.close):
-            try:
-                closer()
-            except Exception:
-                pass
+def _hub_profile_dir(platform: str) -> Path:
+    """采集专用 profile 目录：与账号 profile 完全分开，不跟后端保活抢锁。"""
+    folder = Path(BASE_DIR) / "cookiesFile" / "hub_profiles" / normalize_platform(platform)
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
-#: 上一次打开浏览器用的是哪条路径（"account-profile" / "storage_state"），排障用
-LAST_OPEN_NOTE = ""
+def _open_hub_profile_context(playwright, platform: str, cookie_path: Path, *, headless: bool = True):
+    """用「采集专用 persistent profile」打开浏览器。
 
-
-def _open_context(playwright, cookie_path: Path, *, headless: bool = True):
-    """优先用账号的持久化 profile —— 指纹、代理都与账号一致。
-
-    但后端的保活/巡检会长期占着同一个 profile 目录（``_ProfileGuard`` 是排他的），
-    这时 persistent launch 会直接崩（``TargetClosedError`` + ``Could not open the
-    quota database``）。采集只是只读动作，退化成独立 context + storage_state 更划算：
-    不碰 profile 目录，也就绝不和后端抢锁。
+    账号自己的 profile 会被后端保活长期锁住；但直接退化成一次性 context 又少了
+    localStorage，抖音搜索页会回空态。折中做法：给采集一份自己的持久化目录，每次
+    打开时把账号的 cookie 和 localStorage 注入进去——既有登录态，又不碰账号目录。
     """
-    global LAST_OPEN_NOTE
-    from utils.account_browser import open_persistent_account_context_sync
-
-    try:
-        handle = open_persistent_account_context_sync(playwright, cookie_path, headless=headless)
-        LAST_OPEN_NOTE = "account-profile"
-        return handle
-    except Exception as exc:
-        first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-        LAST_OPEN_NOTE = f"storage_state（profile 被占用：{first_line[:120]}）"
-
     from account_store import read_storage_state
 
     state = read_storage_state(cookie_path) or {}
-    browser = playwright.chromium.launch(
+    context = playwright.chromium.launch_persistent_context(
+        user_data_dir=str(_hub_profile_dir(platform)),
         headless=headless,
         args=[
             "--no-sandbox",
@@ -679,27 +710,148 @@ def _open_context(playwright, cookie_path: Path, *, headless: bool = True):
             "--lang=zh-CN",
             "--disable-dev-shm-usage",
         ],
-    )
-    context = browser.new_context(
-        storage_state=state,
         locale="zh-CN",
         timezone_id="Asia/Shanghai",
         viewport={"width": 1366, "height": 900},
         user_agent=_UA,
     )
-    return _FallbackHandle(browser, context)
+    cookies = _normalize_cookies(state.get("cookies"))
+    if cookies:
+        try:
+            context.add_cookies(cookies)
+        except Exception:
+            for ck in cookies:  # 个别字段不合法时逐条重试，别整批丢
+                try:
+                    context.add_cookies([ck])
+                except Exception:
+                    pass
+    ls_map: dict[str, dict[str, str]] = {}
+    for origin in state.get("origins") or []:
+        if not isinstance(origin, dict):
+            continue
+        name = str(origin.get("origin") or "")
+        pairs = {
+            str(item.get("name")): str(item.get("value") or "")
+            for item in (origin.get("localStorage") or [])
+            if isinstance(item, dict) and item.get("name")
+        }
+        if name and pairs:
+            ls_map[name] = pairs
+    if ls_map:
+        script = (
+            "(function(){var m=" + json.dumps(ls_map, ensure_ascii=False) + ";"
+            "var s=m[location.origin];if(!s)return;"
+            "for(var k in s){try{localStorage.setItem(k,s[k]);}catch(e){}}})();"
+        )
+        try:
+            context.add_init_script(script)
+        except Exception:
+            pass
+    return context
+
+
+#: 上一次打开浏览器用的是哪条路径（"account-profile" / "hub_profile"），排障用
+LAST_OPEN_NOTE = ""
+
+
+def _open_context(
+    playwright,
+    platform: str,
+    cookie_path: Path,
+    *,
+    headless: bool = True,
+    wait_seconds: float = 6.0,
+):
+    """优先用账号的持久化 profile——指纹、代理、localStorage 都与账号一致。
+
+    后端保活会长期锁住账号 profile（``_ProfileGuard`` 排他），这时 persistent
+    launch 直接崩。先短等一下；等不到就用采集专用 profile（见
+    ``_open_hub_profile_context``），既不抢锁也不丢 localStorage。
+    """
+    global LAST_OPEN_NOTE
+    from utils.account_browser import open_persistent_account_context_sync
+
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    last_exc: Exception | None = None
+    while True:
+        try:
+            handle = open_persistent_account_context_sync(playwright, cookie_path, headless=headless)
+            LAST_OPEN_NOTE = "account-profile"
+            return handle
+        except Exception as exc:
+            last_exc = exc
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(2.0)
+
+    reason = type(last_exc).__name__ if last_exc else "unknown"
+    LAST_OPEN_NOTE = f"hub_profile（账号 profile 等 {int(wait_seconds)}s 未释放：{reason}）"
+    return _open_hub_profile_context(playwright, platform, cookie_path, headless=headless)
+
+
+#: 单平台单次采集上限，默认 0 = 不设上限（滚到平台自己说"没有更多了"）。
+#: 搜索页是无限滚动，理论上可以一直拉；真要限制就用 FLOWOPS_HUB_MAX_COLLECT 设个数。
+MAX_COLLECT = max(0, int(os.environ.get("FLOWOPS_HUB_MAX_COLLECT", "0") or 0))
+#: 连续几轮滚动都没有新条目 -> 判定已经到底
+IDLE_ROUNDS = 3
+#: 最多滚多少轮（纯物理兜底，正常页面滚不到这么多）
+MAX_ROUNDS = max(10, int(os.environ.get("FLOWOPS_HUB_MAX_ROUNDS", "400") or 400))
+#: 平台自己给出的"到底了"文案
+_NO_MORE_TEXT = ("没有更多了", "没有更多", "已经到底", "到底了", "暂无更多", "没更多了")
+
+
+def _scroll_once(page: Any) -> None:
+    """把列表往下推一格：滚轮 + 主文档 + 内部滚动容器三路一起上。
+
+    只滚 ``mouse.wheel`` 在虚拟列表上会漏（抖音搜索结果就是），只 ``scrollTo``
+    又推不动内部容器，所以三种都做一遍。
+    """
+    try:
+        page.mouse.move(720, 560)  # 鼠标落在内容区，wheel 才作用在列表上
+        page.mouse.wheel(0, 2600)
+    except Exception:
+        pass
+    try:
+        page.evaluate(
+            """() => {
+                const se = document.scrollingElement || document.documentElement;
+                window.scrollTo(0, se.scrollHeight);
+                const nodes = document.querySelectorAll('div');
+                for (let i = 0; i < nodes.length; i += 1) {
+                    const el = nodes[i];
+                    if (el.clientHeight > 260 && el.scrollHeight - el.clientHeight > 400) {
+                        el.scrollTop = el.scrollHeight;
+                    }
+                }
+            }"""
+        )
+    except Exception:
+        pass
+
+
+def _hit_no_more(page: Any) -> bool:
+    """页面底部是否出现"没有更多了"这类文案。"""
+    try:
+        tail = page.inner_text("body")[-1200:]
+    except Exception:
+        return False
+    return any(key in tail for key in _NO_MORE_TEXT)
 
 
 def collect_via_browser(
     platform: str,
     keyword: str,
     *,
-    limit: int = 20,
+    limit: int = 0,
     media_types: list[str] | None = None,
     headless: bool = True,
     timeout_ms: int = 25000,
 ) -> list[dict[str, Any]]:
-    """打开平台搜索页，拦截响应并解析。签名由页面自己算，我们只收包。"""
+    """打开平台搜索页，一路滚到底，靠拦截响应的方式收数据。
+
+    ``limit=0``（默认）不设人为上限：滚到"没有新条目"或平台提示到底为止，
+    最多 ``MAX_COLLECT`` 条。签名由页面自己算，我们只收包。
+    """
     platform = normalize_platform(platform)
     probe = BROWSER_PROBES.get(platform)
     if not probe:
@@ -709,6 +861,12 @@ def collect_via_browser(
     if cookie_path is None:
         raise RuntimeError(f"{platform} 缺少已登录 cookie，先在账号管理里扫码登录一次")
 
+    want = int(limit or 0)
+    if want > 0:
+        cap = min(want, MAX_COLLECT) if MAX_COLLECT > 0 else want
+    else:
+        cap = MAX_COLLECT if MAX_COLLECT > 0 else 10 ** 9
+
     from playwright.sync_api import sync_playwright  # 延迟导入，CLI 自检不联网
 
     collected: list[dict[str, Any]] = []
@@ -717,7 +875,7 @@ def collect_via_browser(
     with sync_playwright() as p:
         # 出口完全交给 account_browser：账号配了代理走账号代理，否则走系统代理。
         # 不要在这里注入 proxy（"direct://" 会被规范化成 http://direct 而直接崩浏览器）。
-        handle = _open_context(p, cookie_path, headless=headless)
+        handle = _open_context(p, platform, cookie_path, headless=headless)
         try:
             page = handle.new_page()
             target = _search_url(platform, keyword, media_types)
@@ -738,14 +896,49 @@ def collect_via_browser(
                     collected.append(item)
 
             page.on("response", _on_response)
+            # 先进首页热一下：走 storage_state 兜底时没有 localStorage，
+            # 首页的 JS 会补 ttwid / 各类风控 token，再跳搜索页才拿得到数据
+            warm = probe.get("warmup_url")
+            if warm:
+                try:
+                    page.goto(warm, timeout=timeout_ms, wait_until="domcontentloaded")
+                    page.wait_for_timeout(2600)
+                except Exception:
+                    pass
             page.goto(target, timeout=timeout_ms, wait_until="domcontentloaded")
             page.wait_for_timeout(int(probe["wait_ms"]))
-            # 触底加载更多
-            for _ in range(2):
-                if len(collected) >= limit:
+
+            # 一直滚到：连续 3 轮没有新条目 / 平台提示到底 / 触到上限
+            idle = 0
+            for _ in range(MAX_ROUNDS):
+                if len(collected) >= cap:
                     break
-                page.mouse.wheel(0, 2400)
-                page.wait_for_timeout(1600)
+                before = len(collected)
+                _scroll_once(page)
+                page.wait_for_timeout(int(probe.get("scroll_wait_ms", 1800)))
+                if len(collected) > before:
+                    idle = 0
+                    continue
+                idle += 1
+                if idle >= IDLE_ROUNDS:
+                    break
+                if len(collected) > 20 and _hit_no_more(page):
+                    page.wait_for_timeout(1200)  # 等收尾的请求落地
+                    break
+
+            if not collected:
+                # 一条都没收到时别静默返回空数组——多半是验证码/掉登录，报出来才查得动
+                try:
+                    title = page.title()
+                except Exception:
+                    title = ""
+                page.close()
+                if any(k in title for k in ("验证码", "验证", "登录", "captcha", "Captcha")):
+                    raise RuntimeError(
+                        f"{platform} 触发了验证码或登录失效（页面标题：{title}），"
+                        "去账号管理里重新登录该平台再试"
+                    )
+                raise RuntimeError(f"{platform} 没有抓到任何结果（页面标题：{title or '未知'}）")
             page.close()
         finally:
             try:
@@ -753,10 +946,10 @@ def collect_via_browser(
             except Exception:
                 pass
 
-    return collected[:limit]
+    return collected[:cap]
 
 
-def collect_weibo(keyword: str, *, limit: int = 20) -> list[dict[str, Any]]:
+def collect_weibo(keyword: str, *, limit: int = 0) -> list[dict[str, Any]]:
     """微博公开搜索接口（需访客 SUB cookie，裸请求会被 432 风控）。
 
     实测：无登录态直接打 m.weibo.cn/api/container/getIndex 会返回 432，
@@ -783,7 +976,8 @@ def collect_weibo(keyword: str, *, limit: int = 20) -> list[dict[str, Any]]:
     )
     if resp.status_code != 200 or not resp.text.lstrip().startswith("{"):
         raise RuntimeError(f"微博搜索被风控（HTTP {resp.status_code}），需要挂已登录 cookie")
-    return PARSERS["weibo"](resp.json(), keyword)[:limit]
+    items = PARSERS["weibo"](resp.json(), keyword)
+    return items[:limit] if limit else items
 
 
 def _weibo_guest(session: Any, ua: str) -> None:
@@ -802,10 +996,10 @@ def collect_isolated(
     platform: str,
     keyword: str,
     *,
-    limit: int = 20,
+    limit: int = 0,
     media_types: list[str] | None = None,
     headless: bool = True,
-    timeout: int = 180,
+    timeout: int = 900,
 ) -> list[dict[str, Any]]:
     """在一个独立进程里跑采集。
 
@@ -861,12 +1055,15 @@ def search(
     *,
     platforms: list[str] | None = None,
     media_types: Any = None,
-    limit: int = 20,
+    limit: int = 0,
     headless: bool = True,
     persist: bool = True,
     isolate: bool = True,
 ) -> dict[str, Any]:
-    """统一入口：按平台分发采集 → 过滤格式 → 落库。"""
+    """统一入口：按平台分发采集 → 过滤格式 → 落库。
+
+    ``limit=0``（默认）不设人为上限：每个平台滚到底，最多 ``MAX_COLLECT`` 条。
+    """
     platforms = platforms or [k for k, v in PLATFORM_CAPABILITY.items() if v["supported"]]
     ordered: list[str] = []
     for raw_name in platforms:
@@ -876,12 +1073,12 @@ def search(
     platforms = ordered
     result: dict[str, Any] = {"keyword": keyword, "items": [], "errors": {}, "skipped": {}}
     for platform in platforms:
-        cap = PLATFORM_CAPABILITY.get(platform)
-        if not cap:
+        meta = PLATFORM_CAPABILITY.get(platform)
+        if not meta:
             result["errors"][platform] = "未知平台"
             continue
-        if not cap["supported"]:
-            result["skipped"][platform] = cap["note"]
+        if not meta["supported"]:
+            result["skipped"][platform] = meta["note"]
             continue
         wanted_types = _media_for(platform, media_types)
         try:
@@ -1038,7 +1235,7 @@ def register(app) -> None:
                 keyword,
                 platforms=platforms,
                 media_types=media_types,
-                limit=int(data.get("limit") or 20),
+                limit=int(data.get("limit") or 0),
                 headless=bool(data.get("headless", True)),
             )
         except Exception as exc:
@@ -1049,14 +1246,20 @@ def register(app) -> None:
     def hub_items():
         platforms = [p for p in (request.args.get("platforms") or "").split(",") if p]
         media_types = [m for m in (request.args.get("mediaTypes") or "").split(",") if m]
+        keyword = request.args.get("keyword", "")
         rows = query_items(
-            keyword=request.args.get("keyword", ""),
+            keyword=keyword,
             platforms=platforms or None,
             media_types=media_types or None,
             limit=int(request.args.get("limit", 50)),
             offset=int(request.args.get("offset", 0)),
         )
-        return jsonify({"code": 200, "data": rows, "total": len(rows), "msg": None})
+        total = count_items(
+            keyword=keyword,
+            platforms=platforms or None,
+            media_types=media_types or None,
+        )
+        return jsonify({"code": 200, "data": rows, "total": total, "msg": None})
 
     @app.route("/hub/download", methods=["POST"])
     def hub_download():
@@ -1265,7 +1468,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="可多次指定：douyin/xiaohongshu/weibo/kuaishou")
     sp.add_argument("--media-type", action="append", default=None,
                     help="可多次指定：video/image")
-    sp.add_argument("--limit", type=int, default=20)
+    sp.add_argument("--limit", type=int, default=0, help="0 = 不设上限，滚到底")
     sp.add_argument("--headed", action="store_true", help="显示浏览器窗口（首次调试用）")
     sp.add_argument("--json", action="store_true", help="输出 JSON")
 
@@ -1273,7 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--platform", required=True)
     cp.add_argument("--keyword", required=True)
     cp.add_argument("--media-type", action="append", default=None)
-    cp.add_argument("--limit", type=int, default=20)
+    cp.add_argument("--limit", type=int, default=0, help="0 = 不设上限，滚到底")
     cp.add_argument("--headed", action="store_true")
     cp.add_argument("--json", action="store_true")
 
@@ -1290,10 +1493,13 @@ def main(argv: list[str] | None = None) -> int:
                 media_types=args.media_type,
                 headless=not args.headed,
             )
-            print(_MARK + json.dumps({"items": items, "error": ""}, ensure_ascii=False))
+            print(_MARK + json.dumps(
+                {"items": items, "error": "", "note": LAST_OPEN_NOTE}, ensure_ascii=False))
         except Exception as exc:
-            print(_MARK + json.dumps({"items": [], "error": f"{type(exc).__name__}: {exc}"},
-                                     ensure_ascii=False))
+            detail = f"{type(exc).__name__}: {exc}"
+            if LAST_OPEN_NOTE:
+                detail += f" [浏览器路径={LAST_OPEN_NOTE[:110]}]"
+            print(_MARK + json.dumps({"items": [], "error": detail}, ensure_ascii=False))
             return 1
         return 0
 
