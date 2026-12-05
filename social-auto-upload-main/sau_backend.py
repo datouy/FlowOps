@@ -159,6 +159,8 @@ import schedule_suggest
 schedule_suggest.register(app)
 import douyin_topics
 douyin_topics.register(app)
+import douyin_official
+douyin_official.register(app)
 import material_ops
 material_ops.register(app)
 import material_hub

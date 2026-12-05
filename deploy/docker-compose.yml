@@ -1,4 +1,4 @@
-# 云策 YunCe 单容器编排
+# 云策 YunCe 编排（主站 + 抖音官方 CLI 内部服务）
 # 用法（在 deploy/ 目录里执行）：
 #   cp .env.deploy.example .env.deploy && vi .env.deploy
 #   docker compose up -d --build
@@ -10,10 +10,41 @@
 #   data/uploadFile/  上传的图文素材
 #   data/cookies/     uploader 模块缓存
 #   data/logs/        loguru app.log
+#   data/douyin-cli/  抖音官方 CLI 的 OAuth 密钥与 token（敏感）
 
 name: yunce
 
 services:
+  douyin-cli:
+    build:
+      context: ../social-auto-upload-main
+      dockerfile: ../deploy/Dockerfile.douyin-cli
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.cloud.tencent.com/pypi/simple}
+    image: yunce-douyin-cli:${DOUYIN_CLI_TAG:-2026.5.31.1}
+    container_name: yunce-douyin-cli
+    restart: unless-stopped
+    volumes:
+      # OAuth client secret / access token are kept in the official CLI's own
+      # isolated home and are never exposed through the public backend API.
+      - ./data/douyin-cli:/data
+    environment:
+      TZ: Asia/Shanghai
+      DOUYIN_HOME: /data
+      DOUYIN_CLI_HOST: 0.0.0.0
+      DOUYIN_CLI_PORT: 8790
+      DOUYIN_CLI_SERVICE_TOKEN: ${DOUYIN_CLI_SERVICE_TOKEN:-}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   yunce:
     build:
       context: ../social-auto-upload-main
@@ -41,6 +72,8 @@ services:
       - ./data/logs:/app/logs
     environment:
       TZ: Asia/Shanghai
+      DOUYIN_CLI_BASE_URL: http://douyin-cli:8790
+      DOUYIN_CLI_SERVICE_TOKEN: ${DOUYIN_CLI_SERVICE_TOKEN:-}
     # Chromium 需要足够的 /dev/shm，否则会随机崩在发布/私信同步上
     shm_size: "1gb"
     logging:

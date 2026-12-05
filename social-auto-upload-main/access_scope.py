@@ -194,6 +194,7 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
         "/accounts/slots", "/interactiveLogin", "/login", "/loginPrepare",
         "/loginVerify", "/uploadCookie", "/downloadCookie", "/deleteAccount",
         "/getValidAccounts", "/patrol", "/verify", "/updateUserinfo",
+        "/api/v2/douyin/official",
         "/api/v2/tasks/accounts", "/api/v2/publish-checks",
     ), (runtime_config.PERM_ACCOUNT_MANAGE,)),
     (frozenset({"GET"}), ("/getAccounts", "/account-status"), (

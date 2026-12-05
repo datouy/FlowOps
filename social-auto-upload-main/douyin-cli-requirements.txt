@@ -1,0 +1,3 @@
+# Official Douyin OpenAPI CLI. This file is installed only in the Python 3.13
+# sidecar; the main YunCe runtime remains on Python 3.12.
+douyin-cli==2026.5.31.1

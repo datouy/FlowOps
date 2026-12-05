@@ -1,0 +1,27 @@
+# Official Douyin OpenAPI CLI sidecar.
+# Build context: social-auto-upload-main/
+FROM python:3.13-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONIOENCODING=utf-8 \
+    DOUYIN_HOME=/data \
+    DOUYIN_CLI_HOST=0.0.0.0 \
+    DOUYIN_CLI_PORT=8790 \
+    TZ=Asia/Shanghai
+
+WORKDIR /app
+
+ARG PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
+COPY douyin-cli-requirements.txt ./douyin-cli-requirements.txt
+RUN pip config set global.index-url "$PIP_INDEX_URL" \
+ && pip install --no-cache-dir -r douyin-cli-requirements.txt
+
+COPY douyin_official_service.py ./douyin_official_service.py
+RUN mkdir -p /data/config && chmod 700 /data /data/config
+
+EXPOSE 8790
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8790/health',timeout=4).getcode()==200 else 1)" || exit 1
+
+CMD ["python", "douyin_official_service.py"]

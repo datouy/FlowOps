@@ -32,8 +32,9 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { DataAnalysis, InfoFilled, Lock, Picture, User, UserFilled } from '@element-plus/icons-vue'
+import { Connection, DataAnalysis, InfoFilled, Lock, Picture, User, UserFilled } from '@element-plus/icons-vue'
 import AccountManagement from './AccountManagement.vue'
+import DouyinOfficial from './DouyinOfficial.vue'
 import MaterialManagement from './MaterialManagement.vue'
 import OpsConsole from './OpsConsole.vue'
 import UserManagement from './UserManagement.vue'
@@ -46,6 +47,7 @@ const router = useRouter()
 const userStore = useUserStore()
 const itemDefinitions = [
   { value: 'accounts', label: '账号', icon: User, permissions: ['account.manage'] },
+  { value: 'douyin-official', label: '抖音官方 API', icon: Connection, permissions: ['account.manage'] },
   { value: 'team', label: '团队', icon: UserFilled, permissions: ['team.manage'] },
   { value: 'security', label: '安全', icon: Lock, permissions: [] },
   { value: 'materials', label: '素材', icon: Picture, permissions: ['material.write'] },
@@ -55,6 +57,7 @@ const itemDefinitions = [
 const items = computed(() => itemDefinitions.filter(item => !item.permissions.length || userStore.canAny(...item.permissions)))
 const components = {
   accounts: AccountManagement,
+  'douyin-official': DouyinOfficial,
   team: UserManagement,
   security: AccountSecurity,
   materials: MaterialManagement,

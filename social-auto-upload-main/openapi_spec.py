@@ -201,6 +201,38 @@ def build_spec(server_url: str) -> dict:
                 "disabled": {"type": "boolean"},
             },
         },
+        "DouyinOfficialConfigInput": {
+            "type": "object",
+            "required": ["clientKey", "redirectUri", "scopes"],
+            "properties": {
+                "clientKey": {"type": "string", "maxLength": 128},
+                "clientSecret": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "writeOnly": True,
+                    "description": "Optional after the first save; never returned by the API.",
+                },
+                "redirectUri": {"type": "string", "format": "uri"},
+                "scopes": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+        "DouyinOfficialCodeInput": {
+            "type": "object",
+            "required": ["code"],
+            "properties": {"code": {"type": "string", "maxLength": 2048}},
+        },
+        "DouyinOfficialRequestInput": {
+            "type": "object",
+            "required": ["method", "path"],
+            "properties": {
+                "method": {"enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+                "path": {"type": "string", "pattern": "^/"},
+                "params": {"type": "object", "additionalProperties": {"type": "string"}},
+                "form": {"type": "object", "additionalProperties": {"type": "string"}},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                "json": {},
+            },
+        },
     }
     common_errors = {
         "400": _json_response("ErrorEnvelope", "Invalid request"),
@@ -274,6 +306,82 @@ def build_spec(server_url: str) -> dict:
             "get": {
                 "operationId": "getOperationsSummary",
                 "summary": "Read the operations cockpit",
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/status": {
+            "get": {
+                "operationId": "getDouyinOfficialCliStatus",
+                "summary": "Read official Douyin OAuth and CLI service status",
+                "parameters": [{
+                    "name": "probe", "in": "query", "schema": {"type": "boolean", "default": False},
+                }],
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/configure": {
+            "post": {
+                "operationId": "configureDouyinOfficialCli",
+                "summary": "Save OpenAPI app credentials and generate the official OAuth URL",
+                "requestBody": _request_body("DouyinOfficialConfigInput"),
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/exchange": {
+            "post": {
+                "operationId": "exchangeDouyinOfficialCode",
+                "summary": "Exchange an OAuth callback code for a saved token",
+                "requestBody": _request_body("DouyinOfficialCodeInput"),
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/refresh": {
+            "post": {
+                "operationId": "refreshDouyinOfficialToken",
+                "summary": "Refresh the saved official Douyin access token",
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/logout": {
+            "post": {
+                "operationId": "logoutDouyinOfficialCli",
+                "summary": "Delete the saved official Douyin access token",
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/userinfo": {
+            "get": {
+                "operationId": "getDouyinOfficialUserinfo",
+                "summary": "Read the authorized Douyin OpenAPI user profile",
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/comments/list": {
+            "post": {
+                "operationId": "listDouyinOfficialComments",
+                "summary": "List comments through the official Douyin OpenAPI",
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/comments/reply": {
+            "post": {
+                "operationId": "replyDouyinOfficialComment",
+                "summary": "Reply to a comment through the official Douyin OpenAPI",
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/im/send": {
+            "post": {
+                "operationId": "sendDouyinOfficialImMessage",
+                "summary": "Send an enterprise IM message through the official Douyin OpenAPI",
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/douyin/official/request": {
+            "post": {
+                "operationId": "requestDouyinOfficialOpenApi",
+                "summary": "Call an official open.douyin.com path with server-side authentication",
+                "requestBody": _request_body("DouyinOfficialRequestInput"),
                 "responses": {"200": _json_response("JobEnvelope"), **common_errors},
             },
         },
@@ -467,7 +575,7 @@ def build_spec(server_url: str) -> dict:
         "security": [{"YunCeToken": []}],
         "tags": [
             {"name": "Content"}, {"name": "Inbox"}, {"name": "Insights"},
-            {"name": "Auth"}, {"name": "System"},
+            {"name": "Auth"}, {"name": "System"}, {"name": "Integration"},
         ],
         "paths": paths,
         "components": {
