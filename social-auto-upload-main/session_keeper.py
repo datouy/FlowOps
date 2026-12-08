@@ -148,6 +148,15 @@ def platform_touch_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def probe_timeout() -> float:
+    """单个账号保活探针的总超时（含浏览器启动/关闭与 Profile 锁）。
+
+    单步 goto 有超时不代表整个流程有界；这里给整条探针一个硬预算，
+    超时后取消协程、走有界的浏览器关闭路径并释放账号租约。
+    """
+    return max(30.0, _env_float("FLOWOPS_KEEPER_PROBE_TIMEOUT", 180.0))
+
+
 # --------------------------------------------------------------- 调度
 
 def _stable_jitter(platform: int | str, account_id: int, salt: str = "") -> float:
@@ -433,10 +442,16 @@ async def touch_account(account: dict, *, probe: Any = None) -> dict[str, Any]:
     result: dict[str, Any]
     try:
         runner = probe or platform_runner(platform)
+        from utils import browser_timeout
+
         if _account_only(runner):
-            result = await runner(account)
+            result = await browser_timeout.run_with_deadline(
+                runner(account), timeout=probe_timeout(), label="账号保活触达",
+            )
         else:
-            result = await runner(cookie_path, account)
+            result = await browser_timeout.run_with_deadline(
+                runner(cookie_path, account), timeout=probe_timeout(), label="账号保活触达",
+            )
     except Exception as exc:
         logger.warning("账号 {} 保活触达异常: {}", account_id, exc)
         result = {

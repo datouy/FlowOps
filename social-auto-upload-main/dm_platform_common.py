@@ -972,7 +972,7 @@ class BaseDmSync:
             return self.scan_account(settings, account)
         except Exception as exc:
             message = (
-                str(exc) if isinstance(self._is_expected_error(exc))
+                str(exc) if self._is_expected_error(exc)
                 else self.friendly_error(exc)
             )
             return self._failed_account_result(

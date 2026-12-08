@@ -184,6 +184,7 @@ _COOKIE_FILE_RE = re.compile(r"^[0-9a-f]{32}\.json$")
 # 凭据文件：迁移前是明文 ``<32hex>.json``，迁移后是密文 ``<32hex>.enc``。
 # 两种都要认——账号表里记的是逻辑名（.json），密文是同一名字换后缀。
 _CREDENTIAL_FILE_RE = re.compile(r"^[0-9a-f]{32}\.(json|enc)$")
+_SHOP_AUTH_FILE_RE = re.compile(r"^([0-9a-f]{32})\.shop-auth\.(json|enc)$")
 
 
 def _logical_cookie_name(name: str) -> str:
@@ -192,6 +193,15 @@ def _logical_cookie_name(name: str) -> str:
     if text.endswith(".enc"):
         return text[:- len(".enc")] + ".json"
     return text
+
+
+def _credential_owner_name(name: str) -> str:
+    """Return the account-table cookie name for a normal or shop credential."""
+    text = str(name or "")
+    match = _SHOP_AUTH_FILE_RE.fullmatch(text)
+    if match:
+        return f"{match.group(1)}.json"
+    return _logical_cookie_name(text)
 
 
 def credential_file(cookies_dir: Path, cookie_name: str) -> Path | None:
@@ -942,11 +952,11 @@ class AccountStore:
             if not path.is_file():
                 continue
             name = path.name
-            if not _CREDENTIAL_FILE_RE.match(name):
+            if not (_CREDENTIAL_FILE_RE.match(name) or _SHOP_AUTH_FILE_RE.match(name)):
                 continue
             # 账号表里记的是逻辑名（.json）；密文是同一个名字换后缀。
-            logical = _logical_cookie_name(name)
-            if logical in used:
+            owner = _credential_owner_name(name)
+            if owner in used:
                 continue
             orphans.append(path)
         return orphans
@@ -966,14 +976,26 @@ class AccountStore:
         }
 
     def _remove_cookie(self, cookie_name: str) -> bool:
-        """删除一个凭据文件（明文 + 密文一起清）。"""
+        """删除账号的全部凭据文件（主登录态 + 小店授权 + 持久 Profile）。"""
         if not cookie_name:
             return False
-        logical = _logical_cookie_name(cookie_name)
-        if not _CREDENTIAL_FILE_RE.match(cookie_name) and not _CREDENTIAL_FILE_RE.match(logical):
+        logical = _credential_owner_name(cookie_name)
+        if not (
+            _CREDENTIAL_FILE_RE.match(cookie_name)
+            or _SHOP_AUTH_FILE_RE.match(cookie_name)
+            or _CREDENTIAL_FILE_RE.match(logical)
+        ):
             return False
+        shop_stem = logical[: -len(".json")] + ".shop-auth"
         removed = False
-        for name in {cookie_name, logical}:
+        for name in {
+            cookie_name,
+            _logical_cookie_name(cookie_name),
+            logical,
+            logical.replace(".json", ".enc"),
+            f"{shop_stem}.json",
+            f"{shop_stem}.enc",
+        }:
             path = self.cookies_dir / name
             try:
                 if path.exists():
@@ -990,6 +1012,10 @@ class AccountStore:
         except Exception:
             pass
         return removed
+
+    def remove_credentials(self, cookie_name: str) -> bool:
+        """Public account-deletion entry point shared by legacy routes."""
+        return self._remove_cookie(cookie_name)
 
     def stats(self) -> dict[str, Any]:
         self.ensure_schema()

@@ -242,6 +242,14 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
         "/material-status",
     ), _MATERIAL_READERS),
 
+    # 素材搜索中台（/hub/*）：读取接口归素材读取权限，搜索与下载归 material.write。
+    (frozenset({"GET"}), (
+        "/hub/platforms", "/hub/items",
+    ), _MATERIAL_READERS),
+    (frozenset({"POST", "PUT", "PATCH", "DELETE"}), (
+        "/hub/search", "/hub/download",
+    ), (runtime_config.PERM_MATERIAL_WRITE,)),
+
     # 内容编辑、AI 写作和平台文案辅助。
     (frozenset({"POST", "PUT", "PATCH", "DELETE"}), (
         "/api/v2/contents", "/api/v2/posts", "/api/v2/ai", "/ai/",

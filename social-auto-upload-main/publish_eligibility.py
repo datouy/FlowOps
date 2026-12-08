@@ -31,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -354,6 +354,42 @@ def latest_by_account(base_dir: str | Path | None = None) -> dict[str, dict[str,
         return {}
 
 
+def prune(*, keep_days: int = 400, per_account: int = 0, base_dir=None) -> int:
+    """按保留期限和每账号条数上限清理发布自检记录，返回删除条数。
+
+    自检表只追加不删除，随账号反复预检会一直涨，需要纳入统一维护任务。
+    """
+    keep_days = max(1, int(keep_days or 400))
+    per_account = max(0, int(per_account or 0))
+    deleted = 0
+    try:
+        init_schema(base_dir)
+        with connect(db_path(base_dir), timeout=30) as conn:
+            cutoff = now_text(datetime.now() - timedelta(days=keep_days))
+            deleted += int(conn.execute(
+                "DELETE FROM account_publish_checks WHERE checked_at < ?", (cutoff,),
+            ).rowcount or 0)
+            if per_account:
+                deleted += int(conn.execute(
+                    """
+                    DELETE FROM account_publish_checks
+                    WHERE id IN (
+                        SELECT id FROM (
+                            SELECT id, ROW_NUMBER() OVER (
+                                PARTITION BY account_id ORDER BY id DESC
+                            ) AS rn
+                            FROM account_publish_checks
+                        ) WHERE rn > ?
+                    )
+                    """,
+                    (per_account,),
+                ).rowcount or 0)
+            conn.commit()
+    except Exception:
+        pass
+    return deleted
+
+
 # --------------------------------------------------------------- 探针
 
 def _account_row(account_id: int, base_dir: str | Path | None = None) -> dict[str, Any] | None:
@@ -448,6 +484,22 @@ def _probe_headless() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def _check_timeout() -> float:
+    """发布预检总超时（含浏览器启动/关闭与 Profile 锁）。"""
+    import os
+
+    from utils import browser_timeout
+
+    raw = str(os.environ.get("FLOWOPS_PUBLISH_CHECK_TIMEOUT", "")).strip()
+    try:
+        value = float(raw)
+        if value > 0:
+            return value
+    except (TypeError, ValueError):
+        pass
+    return browser_timeout.read_timeout(default=180.0)
+
+
 def run_publish_check(account_id: int, *, base_dir: str | Path | None = None) -> dict[str, Any]:
     """同步入口：跑一次发布自检并落库。给接口/脚本用。"""
     account = _account_row(account_id, base_dir=base_dir)
@@ -469,7 +521,13 @@ def run_publish_check(account_id: int, *, base_dir: str | Path | None = None) ->
             "reason": f"账号正被其他任务占用: {exc}"[:300], "checkedAt": now_text(),
         }
     try:
-        result = asyncio.run(probe_publish(account, headless=_probe_headless()))
+        from utils import browser_timeout
+
+        result = asyncio.run(browser_timeout.run_with_deadline(
+            probe_publish(account, headless=_probe_headless()),
+            timeout=_check_timeout(),
+            label="发布预检",
+        ))
     except Exception as exc:
         logger.warning("账号 {} 发布自检异常: {}", account_id, exc)
         result = {

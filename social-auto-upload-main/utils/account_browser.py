@@ -276,6 +276,8 @@ def _prepare(
         save_fingerprint(resolved, fingerprint)
     profile = profile_dir(resolved, stable_account_id)
     profile.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        profile.chmod(0o700)
     launch_args = [
         "--no-sandbox",
         "--disable-blink-features=AutomationControlled",

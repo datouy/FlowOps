@@ -27,13 +27,13 @@ from conf import BASE_DIR
 from db_utils import connect as db_connect
 from account_store import (
     DEFAULT_FAIL_THRESHOLD,
-    PLATFORMS,
     STATUS_TEXT,
     get_store,
     platform_type_of,
     read_storage_state,
 )
 from account_capabilities import build_account_capabilities
+from platform_catalog import build_catalog as build_platform_catalog
 import account_safety
 import runtime_config
 import access_scope
@@ -515,10 +515,28 @@ def tencent_shop_auth_start():
     """视频号小店独立授权：开一次性扫码会话（不对接发布会话）。"""
     from uploader.tencent_uploader.shop_auth import TencentShopAuthSession
     data = request.get_json(force=True) or {}
-    account_file = str(data.get("accountFile") or data.get("cookie") or "").strip()
-    if not account_file:
-        return jsonify({"code": 400, "msg": "accountFile 不能为空", "data": None}), 400
-    session = TencentShopAuthSession(account_file)
+    try:
+        account_id = int(data.get("accountId") or 0)
+    except (TypeError, ValueError):
+        account_id = 0
+    if not account_id:
+        return jsonify({"code": 400, "msg": "accountId 不能为空", "data": None}), 400
+    store = get_store(BASE_DIR)
+    account = store.get(account_id)
+    if not account or int(account.get("platform", {}).get("type") or 0) != 2:
+        return jsonify({"code": 404, "msg": "视频号账号不存在", "data": None}), 404
+    cookie_name = str((account.get("cookie") or {}).get("name") or "").strip()
+    if not access_scope.account_in_scope(
+        account_id=account_id,
+        account_name=str(account.get("name") or ""),
+        cookie_file=cookie_name,
+    ):
+        return access_scope.forbidden("无权操作该视频号账号")
+    credential_path = Path(BASE_DIR) / "cookiesFile" / Path(cookie_name).name
+    try:
+        session = TencentShopAuthSession(credential_path)
+    except ValueError as exc:
+        return jsonify({"code": 400, "msg": str(exc), "data": None}), 400
     result = asyncio.run(session.run(headless=True))
     code = 200 if result.get("success") else 202
     return jsonify({"code": code, "msg": None, "data": result}), code
@@ -988,10 +1006,17 @@ def interactive_login_stop():
 
 
 def _platform_catalog() -> list:
-    return [
-        {"type": pid, "key": meta["key"], "label": meta["label"]}
-        for pid, meta in sorted(PLATFORMS.items())
-    ]
+    return build_platform_catalog()
+
+
+@app.route('/api/v2/platforms', methods=['GET'])
+def api_v2_platforms():
+    """平台能力单一来源：前端不得再维护平台名称与限制副本。"""
+    return jsonify({
+        "code": 200,
+        "msg": None,
+        "data": {"items": build_platform_catalog()},
+    }), 200
 
 
 def _account_error_kind(item: dict) -> str:
@@ -2592,13 +2617,11 @@ def delete_account():
                     remove_environment(cookie_file_path, account_id)
                 except Exception as env_err:
                     logger.warning("删除账号持久浏览器目录失败: {}", env_err)
-                cookie_paths = {cookie_file_path, resolve_credential_path(cookie_file_path)}
-                for candidate in (path for path in cookie_paths if path is not None):
-                    try:
-                        candidate.unlink(missing_ok=True)
-                        logger.info("Cookie 文件已删除: {}", candidate)
-                    except Exception as e:
-                        logger.warning("删除 Cookie 文件失败: {}", e)
+                try:
+                    get_store(BASE_DIR).remove_credentials(str(record['filePath']))
+                    logger.info("账号凭据与小店授权文件已删除")
+                except Exception as e:
+                    logger.warning("删除账号凭据失败: {}", e)
 
             # 删除数据库记录
             cursor.execute("DELETE FROM user_info WHERE id = ?", (account_id,))

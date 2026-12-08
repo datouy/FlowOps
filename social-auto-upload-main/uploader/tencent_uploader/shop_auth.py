@@ -9,6 +9,7 @@ pollingController（可 cancel、scanCallback 去重），成功后取作者信�
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
 from pathlib import Path
@@ -17,10 +18,32 @@ from typing import Any, Callable
 from patchright.async_api import async_playwright
 
 from conf import BASE_DIR, LOCAL_CHROME_HEADLESS
+from utils.account_browser import save_account_storage_state
 from utils.log import tencent_logger
 
 SHOP_AUTH_URL = "https://channels.weixin.qq.com/shop"
 SHOP_AUTH_SUCCESS_MARKERS = ("授权成功", "已授权", "绑定成功")
+_COOKIE_NAME_RE = re.compile(r"^[0-9a-f]{32}\.json$")
+
+
+def shop_auth_path(credential_path: str | Path, credential_root: str | Path | None = None) -> Path:
+    """Resolve the separate, encrypted shop-auth credential path.
+
+    Shop authorization is a different session from publishing.  Persisting it
+    over the normal account credential was both a data-loss bug and an
+    encryption bypass.  The logical file stays next to the account credential
+    so backups and deletion can keep them together, but has a distinct suffix.
+    """
+    root = Path(credential_root or (Path(BASE_DIR) / "cookiesFile")).resolve()
+    source = Path(credential_path)
+    if not _COOKIE_NAME_RE.fullmatch(source.name):
+        raise ValueError("小店授权只接受账号库生成的凭据文件名")
+    target = (root / source.name).with_name(
+        f"{source.name[:-len('.json')]}.shop-auth.json"
+    ).resolve()
+    if target.parent != root:
+        raise ValueError("小店授权凭据路径越界")
+    return target
 
 
 def _msg(emoji: str, text: str) -> str:
@@ -36,9 +59,10 @@ class TencentShopAuthSession:
         qrcode_callback: Callable[[dict], Any] | None = None,
         timeout_seconds: float = 300,
         poll_interval: float = 3,
+        credential_root: str | Path | None = None,
     ):
         self.session_id = uuid.uuid4().hex[:12]
-        self.account_file = str(account_file)
+        self.account_file = str(shop_auth_path(account_file, credential_root))
         self.qrcode_callback = qrcode_callback
         self.timeout_seconds = float(timeout_seconds)
         self.poll_interval = float(poll_interval)
@@ -96,16 +120,22 @@ class TencentShopAuthSession:
                         await self._emit_scan({"session_id": self.session_id, "scanned": True})
                     if state == "authorized":
                         try:
-                            shot = Path(BASE_DIR) / f"shop_auth_{self.session_id}.json"
-                            storage = await context.storage_state()
-                            shot.write_text(__import__("json").dumps(storage)[:0], encoding="utf-8")
-                        except Exception:
-                            pass
-                        try:
-                            await context.storage_state(path=self.account_file)
-                        except Exception:
-                            pass
-                        return {"success": True, "status": "authorized", "session_id": self.session_id}
+                            saved = await save_account_storage_state(context, self.account_file)
+                        except Exception as exc:
+                            tencent_logger.warning(_msg("🔐", f"小店授权凭据加密保存失败: {exc}"))
+                            saved = False
+                        if not saved:
+                            return {
+                                "success": False,
+                                "status": "credential_save_failed",
+                                "session_id": self.session_id,
+                            }
+                        return {
+                            "success": True,
+                            "status": "authorized",
+                            "session_id": self.session_id,
+                            "credential": Path(self.account_file).name,
+                        }
                     await asyncio.sleep(self.poll_interval)
                 return {"success": False, "status": "timeout", "session_id": self.session_id}
             finally:

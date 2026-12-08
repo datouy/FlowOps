@@ -356,6 +356,43 @@ def state_for(account_id: int, base_dir: str | Path | None = None) -> dict[str, 
     }
 
 
+def prune(*, keep_days: int = 400, per_account: int = 0, base_dir=None) -> int:
+    """按保留期限和每账号条数上限清理账本，返回删除条数。
+
+    账本是追加写流水账，保活一天写几十条，必须纳入统一维护任务，
+    否则半年就会涨成几十万行拖慢查询。
+    """
+    keep_days = max(1, int(keep_days or 400))
+    per_account = max(0, int(per_account or 0))
+    deleted = 0
+    try:
+        init_schema(base_dir)
+        with connect(db_path(base_dir), timeout=30) as conn:
+            cutoff = now_text(datetime.now() - timedelta(days=keep_days))
+            deleted += int(conn.execute(
+                "DELETE FROM account_session_ledger WHERE touched_at < ?", (cutoff,),
+            ).rowcount or 0)
+            if per_account:
+                deleted += int(conn.execute(
+                    """
+                    DELETE FROM account_session_ledger
+                    WHERE id IN (
+                        SELECT id FROM (
+                            SELECT id, ROW_NUMBER() OVER (
+                                PARTITION BY account_id ORDER BY id DESC
+                            ) AS rn
+                            FROM account_session_ledger
+                        ) WHERE rn > ?
+                    )
+                    """,
+                    (per_account,),
+                ).rowcount or 0)
+            conn.commit()
+    except Exception:
+        pass
+    return deleted
+
+
 # ------------------------------------------------------- sid_guard 等窗口解析
 
 def parse_sid_guard(value: str) -> dict[str, Any] | None:

@@ -436,8 +436,15 @@ def write_storage_state(
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.tmp")
     try:
-        tmp.write_bytes(blob)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(blob)
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
         os.replace(tmp, target)
+        if os.name != "nt":
+            os.chmod(target, 0o600)
     finally:
         try:
             tmp.unlink(missing_ok=True)
