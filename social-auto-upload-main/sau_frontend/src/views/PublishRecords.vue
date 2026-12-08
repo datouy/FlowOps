@@ -587,6 +587,7 @@ import { ref, computed, onActivated, onDeactivated, onMounted, onUnmounted } fro
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { http } from '@/utils/request'
 import { useAccountStore } from '@/stores/account'
+import { useLivePolling } from '@/composables/useLivePolling'
 
 const view = ref('overview')
 const accountStore = useAccountStore()
@@ -661,7 +662,6 @@ const dateShortcuts = [
 const trend = ref({ months: 6, series: [] })
 const funnel = ref({ days: 30, stages: [], inbound_messages: 0, outbound_messages: 0 })
 const completion = ref({ estimated: false, estimated_completion: 0 })
-let timer = null
 let syncPollTimer = null
 
 async function loadTrend() {
@@ -1113,24 +1113,50 @@ async function submitReplacement() {
   }
 }
 
+// 仍在流转中的任务状态：只有这些任务展开时，子项才需要继续轮询刷新。
+const ACTIVE_JOB_STATUSES = ['pending', 'running', 'pending_review', 'scheduled', 'processing']
+
+async function loadSummary() {
+  if (hasNoAccounts.value) return
+  const stats = await http.get('/stats/summary', buildSummaryParams())
+  summary.value = stats.data
+}
+
+async function loadJobs() {
+  if (hasNoAccounts.value) return
+  const jobResult = await http.get('/jobs', { page: jobPage.value, page_size: 50 })
+  jobs.value = jobResult.data
+  jobPagination.value = jobResult.pagination || jobPagination.value
+  // 只刷新展开且仍在流转中的任务子项，终态任务不再反复拉取
+  const activeIds = expandedJobIds.value.filter((id) => {
+    const job = jobs.value.find((item) => String(item.id) === String(id))
+    return job && ACTIVE_JOB_STATUSES.includes(job.status)
+  })
+  if (activeIds.length) await Promise.all(activeIds.map((jobId) => loadJobItems(jobId, true)))
+}
+
+async function loadSideInfo() {
+  if (hasNoAccounts.value) return
+  const [accountResult, unmatchedResult, notifyResult] = await Promise.all([
+    http.get('/account-status'),
+    http.get('/stats/unmatched'),
+    http.get('/notify/status'),
+  ])
+  accountStatus.value = accountResult.data
+  unmatched.value = unmatchedResult.data
+  notify.value = notifyResult.data
+}
+
+async function loadStats() {
+  if (hasNoAccounts.value) return
+  await Promise.all([loadSummary(), loadTrend(), loadFunnel()])
+}
+
 async function loadAll() {
   if (hasNoAccounts.value) return
   try {
-    const [stats, jobResult, accountResult, unmatchedResult, notifyResult] = await Promise.all([
-      http.get('/stats/summary', buildSummaryParams()),
-      http.get('/jobs', { page: jobPage.value, page_size: 50 }),
-      http.get('/account-status'),
-      http.get('/stats/unmatched'),
-      http.get('/notify/status'),
-    ])
-    summary.value = stats.data
-    jobs.value = jobResult.data
-    jobPagination.value = jobResult.pagination || jobPagination.value
-    accountStatus.value = accountResult.data
-    unmatched.value = unmatchedResult.data
-    notify.value = notifyResult.data
-    await Promise.all([loadTrend(), loadFunnel()])
-    await Promise.all(expandedJobIds.value.map(jobId => loadJobItems(jobId, true)))
+    await Promise.all([loadSummary(), loadJobs(), loadSideInfo(), loadTrend(), loadFunnel()])
+    await Promise.all(expandedJobIds.value.map((jobId) => loadJobItems(jobId, true)))
   } catch (error) {
     console.error(error)
   }
@@ -1197,18 +1223,7 @@ async function triggerSync() {
   }
 }
 
-function startAutoRefresh() {
-  recordsActive = true
-  if (timer) return
-  timer = setInterval(loadAll, 10000)
-}
-
-function stopBackgroundPolling() {
-  recordsActive = false
-  if (timer) {
-    clearInterval(timer)
-    timer = null
-  }
+function clearSyncPolling() {
   if (syncPollTimer) {
     clearInterval(syncPollTimer)
     syncPollTimer = null
@@ -1216,7 +1231,12 @@ function stopBackgroundPolling() {
 }
 
 let initialLoadFinished = false
-let recordsActive = false
+
+// 分三档轮询：任务队列快刷、账号/待关联/通知中速、统计看板慢刷。
+// useLivePolling 保证上一轮跑完才排下一轮，且页面隐藏/停用时自动停表。
+useLivePolling(loadJobs, { interval: 10000, isActive: () => !hasNoAccounts.value })
+useLivePolling(loadSideInfo, { interval: 30000, isActive: () => !hasNoAccounts.value })
+useLivePolling(loadStats, { interval: 60000, isActive: () => !hasNoAccounts.value })
 
 onMounted(async () => {
   try {
@@ -1226,14 +1246,12 @@ onMounted(async () => {
   }
   await loadAll()
   initialLoadFinished = true
-  if (recordsActive) startAutoRefresh()
 })
 onActivated(async () => {
-  startAutoRefresh()
   if (initialLoadFinished) await loadAll()
 })
-onDeactivated(stopBackgroundPolling)
-onUnmounted(stopBackgroundPolling)
+onDeactivated(clearSyncPolling)
+onUnmounted(clearSyncPolling)
 </script>
 
 <style scoped>
