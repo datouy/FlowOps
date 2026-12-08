@@ -6,7 +6,7 @@
 # 三个静态路由，把 dist 的内容放到 /app 根上就是一个端口跑起整站，不需要 CORS。
 
 # ---------- 阶段 1：构建前端 ----------
-FROM node:20-bookworm-slim AS web
+FROM node:22-bookworm-slim AS web
 
 WORKDIR /web
 

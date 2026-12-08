@@ -11,10 +11,14 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-DATABASES = ("database.db", "publish_jobs.db", "ops_center.db", "ai_pack_jobs.db")
+DATABASES = (
+    "database.db", "publish_jobs.db", "ops_center.db", "ai_pack_jobs.db",
+    "event_bus.db",
+)
 REQUIRED_TABLES = {
     "database.db": {"user_info", "file_records", "users", "sessions", "audit_logs"},
     "publish_jobs.db": {"jobs", "publish_items", "publish_executors", "job_events"},
+    "event_bus.db": {"webhook_subscriptions", "webhook_outbox"},
 }
 REQUIRED_ENV_KEYS = {"YUNCE_HOST", "YUNCE_PORT", "YUNCE_ACCESS_TOKEN"}
 
@@ -112,7 +116,7 @@ def verify_data_dir(root: Path) -> dict:
     env_file = _find_env(root)
     env_keys: set[str] = set()
     if env_file is None:
-        warnings.append("备份中没有找到环境变量文件")
+        warnings.append("业务数据包不包含环境变量文件；请从独立密钥库恢复")
     else:
         try:
             for line in env_file.read_text(encoding="utf-8-sig").splitlines():
@@ -147,6 +151,10 @@ def verify_archive(archive: Path) -> dict:
                 bundle.extractall(target, filter="data")
             else:
                 for member in bundle.getmembers():
+                    if member.issym() or member.islnk() or not (
+                        member.isfile() or member.isdir()
+                    ):
+                        raise ValueError(f"压缩包包含不支持的成员：{member.name}")
                     destination = (target / member.name).resolve()
                     if target.resolve() not in destination.parents and destination != target.resolve():
                         raise ValueError(f"压缩包包含越界路径：{member.name}")
