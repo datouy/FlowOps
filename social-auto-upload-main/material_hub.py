@@ -51,6 +51,7 @@ from urllib.parse import quote
 
 from conf import BASE_DIR
 from db_utils import connect
+import access_scope
 
 DB = Path(BASE_DIR) / "db" / "database.db"
 COOKIE_DIR = Path(BASE_DIR) / "cookies"
@@ -830,13 +831,14 @@ def _search_url(platform: str, keyword: str, media_types: list[str] | None) -> s
 
 
 # ------------------------------------------------------------------ 抓取执行
-def _cookie_for(platform: str) -> Path | None:
-    """从账号表里挑一个该平台已登录账号的 storage_state。
+def _in_scope_accounts(platform: str) -> list[dict[str, Any]]:
+    """该平台下、当前令牌范围内、且有有效凭据的账号列表。
 
-    真实凭据落在 ``cookiesFile/<32hex>.json|.enc``（见 ``account_store``），
-    ``cookies/`` 只是历史目录，两个都看一遍。
+    账号隔离的第一道防线：不再"按平台扫目录猜"，只认 account_store 里的
+    账号行，并同步过 access_scope.account_in_scope 权限范围。
     """
     platform = normalize_platform(platform)
+    out: list[dict[str, Any]] = []
     try:
         from account_store import credential_file, get_store, platform_type_of
 
@@ -846,18 +848,59 @@ def _cookie_for(platform: str) -> Path | None:
             if not name:
                 continue
             path = credential_file(store.cookies_dir, name)
-            if path and path.is_file():
-                return path
+            if not path or not path.is_file():
+                continue
+            if not access_scope.account_in_scope(
+                account_id=acc.get("id"),
+                account_name=str(acc.get("name") or ""),
+                cookie_file=name,
+            ):
+                continue
+            out.append({
+                "id": int(acc.get("id") or 0),
+                "name": str(acc.get("name") or ""),
+                "cookie_name": name,
+                "cookie_path": str(path),
+            })
     except Exception:
         pass
-    # 兜底：扫目录按平台名猜
-    for base in (Path(BASE_DIR) / "cookiesFile", COOKIE_DIR):
-        if not base.is_dir():
-            continue
-        for path in sorted(base.glob("*.json")) + sorted(base.glob("*.enc")):
-            if platform in path.name.lower():
-                return path
+    return out
+
+
+def resolve_account(platform: str, account_id: Any = None) -> dict[str, Any] | None:
+    """按平台解析一个采集账号；account_id 缺省时不自动挑第一个。
+
+    account_id 可以是账号 id / 账号名 / Cookie 文件名（与权限范围对齐）。
+    解析不到、不在范围内或凭据缺失时返回 None，由调用方决定是否走公开
+    索引或报"未指定账号"。
+    """
+    platform = normalize_platform(platform)
+    if account_id is None or str(account_id).strip() == "":
+        return None
+    wanted = str(account_id).strip()
+    for acc in _in_scope_accounts(platform):
+        if (
+            str(acc["id"]) == wanted
+            or acc["name"] == wanted
+            or acc["cookie_name"] == wanted
+            or Path(acc["cookie_name"]).stem == wanted
+        ):
+            return acc
     return None
+
+
+def _any_account_in_scope(platform: str) -> bool:
+    """平台是否有范围内可用的账号（给平台能力面板用，不涉及身份选择）。"""
+    return bool(_in_scope_accounts(platform))
+
+
+def _cookie_for(platform: str) -> Path | None:
+    """兼容旧调用：返回范围内第一个账号的凭据路径。
+
+    仅供"该平台是否有可用账号"这类探测使用；采集入口不再依赖它选账号。
+    """
+    accounts = _in_scope_accounts(platform)
+    return Path(accounts[0]["cookie_path"]) if accounts else None
 
 
 def _normalize_cookies(raw: Any) -> list[dict[str, Any]]:
@@ -891,14 +934,25 @@ def _normalize_cookies(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _hub_profile_dir(platform: str) -> Path:
-    """采集专用 profile 目录：与账号 profile 完全分开，不跟后端保活抢锁。"""
-    folder = Path(BASE_DIR) / "cookiesFile" / "hub_profiles" / normalize_platform(platform)
+def _hub_profile_dir(platform: str, account_id: Any = None) -> Path:
+    """采集专用 profile 目录：按「平台 + 账号」隔离，不与后端保活抢锁。
+
+    目录只按平台命名时，不同账号的 Cookie/localStorage 会注入同一份目录，
+    多账号连续搜索会复用上一个账号的身份。这里把账号 id 拼进目录名，
+    保证一个账号一份目录；指纹/代理在打开时按账号注入。
+    """
+    segment = normalize_platform(platform)
+    if account_id is not None and str(account_id).strip() != "":
+        segment = f"{segment}_{account_id}"
+    folder = Path(BASE_DIR) / "cookiesFile" / "hub_profiles" / segment
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
-def _open_hub_profile_context(playwright, platform: str, cookie_path: Path, *, headless: bool = True):
+def _open_hub_profile_context(
+    playwright, platform: str, cookie_path: Path, *,
+    account_id: Any = None, headless: bool = True,
+):
     """用「采集专用 persistent profile」打开浏览器。
 
     账号自己的 profile 会被后端保活长期锁住；但直接退化成一次性 context 又少了
@@ -906,22 +960,35 @@ def _open_hub_profile_context(playwright, platform: str, cookie_path: Path, *, h
     打开时把账号的 cookie 和 localStorage 注入进去——既有登录态，又不碰账号目录。
     """
     from account_store import read_storage_state
+    from utils.account_browser import account_fingerprint, proxy_settings
+    from utils.account_fingerprint import (
+        context_options as fingerprint_context_options,
+        fingerprint_init_script,
+    )
 
     state = read_storage_state(cookie_path) or {}
-    context = playwright.chromium.launch_persistent_context(
-        user_data_dir=str(_hub_profile_dir(platform)),
-        headless=headless,
-        args=[
+    fingerprint = account_fingerprint(cookie_path, account_id=account_id)
+    launch_kwargs: dict[str, Any] = {
+        "headless": headless,
+        "args": [
             "--no-sandbox",
             "--disable-blink-features=AutomationControlled",
             "--lang=zh-CN",
             "--disable-dev-shm-usage",
         ],
-        locale="zh-CN",
-        timezone_id="Asia/Shanghai",
-        viewport={"width": 1366, "height": 900},
-        user_agent=_UA,
+        **fingerprint_context_options(fingerprint),
+    }
+    proxy = proxy_settings(cookie_path)
+    if proxy:
+        launch_kwargs["proxy"] = proxy
+    context = playwright.chromium.launch_persistent_context(
+        user_data_dir=str(_hub_profile_dir(platform, account_id)),
+        **launch_kwargs,
     )
+    try:
+        context.add_init_script(script=fingerprint_init_script(fingerprint))
+    except Exception:
+        pass
     cookies = _normalize_cookies(state.get("cookies"))
     if cookies:
         try:
@@ -966,6 +1033,7 @@ def _open_context(
     platform: str,
     cookie_path: Path,
     *,
+    account_id: Any = None,
     headless: bool = True,
     wait_seconds: float = 6.0,
 ):
@@ -982,7 +1050,9 @@ def _open_context(
     last_exc: Exception | None = None
     while True:
         try:
-            handle = open_persistent_account_context_sync(playwright, cookie_path, headless=headless)
+            handle = open_persistent_account_context_sync(
+                playwright, cookie_path, account_id=account_id, headless=headless
+            )
             LAST_OPEN_NOTE = "account-profile"
             return handle
         except Exception as exc:
@@ -993,7 +1063,9 @@ def _open_context(
 
     reason = type(last_exc).__name__ if last_exc else "unknown"
     LAST_OPEN_NOTE = f"hub_profile（账号 profile 等 {int(wait_seconds)}s 未释放：{reason}）"
-    return _open_hub_profile_context(playwright, platform, cookie_path, headless=headless)
+    return _open_hub_profile_context(
+        playwright, platform, cookie_path, account_id=account_id, headless=headless
+    )
 
 
 #: 单平台单次采集上限，默认 0 = 不设上限（滚到平台自己说"没有更多了"）。
@@ -1053,6 +1125,7 @@ def collect_via_browser(
     media_types: list[str] | None = None,
     headless: bool = True,
     timeout_ms: int = 25000,
+    account: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """打开平台搜索页，一路滚到底，靠拦截响应的方式收数据。
 
@@ -1064,9 +1137,9 @@ def collect_via_browser(
     if not probe:
         raise ValueError(f"平台 {platform} 没有浏览器采集路径")
 
-    cookie_path = _cookie_for(platform)
-    if cookie_path is None:
-        raise RuntimeError(f"{platform} 缺少已登录 cookie，先在账号管理里扫码登录一次")
+    if not account:
+        raise RuntimeError(f"{platform} 未指定采集账号，请先在账号管理里选择要用的账号")
+    cookie_path = Path(account["cookie_path"])
 
     want = int(limit or 0)
     if want > 0:
@@ -1082,7 +1155,7 @@ def collect_via_browser(
     with sync_playwright() as p:
         # 出口完全交给 account_browser：账号配了代理走账号代理，否则走系统代理。
         # 不要在这里注入 proxy（"direct://" 会被规范化成 http://direct 而直接崩浏览器）。
-        handle = _open_context(p, platform, cookie_path, headless=headless)
+        handle = _open_context(p, platform, cookie_path, account_id=account.get("id"), headless=headless)
         try:
             page = handle.new_page()
             target = _search_url(platform, keyword, media_types)
@@ -1199,6 +1272,29 @@ def _weibo_guest(session: Any, ua: str) -> None:
 _MARK = "###HUB_JSON###"
 
 
+class SearchCancelled(RuntimeError):
+    """素材采集被用户取消（异步任务回收用）。"""
+
+
+def _kill_process_tree(proc) -> None:
+    """终止子进程及其整个进程树（含它拉起的浏览器进程）。"""
+    import subprocess
+
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True, timeout=15,
+            )
+            return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
 def collect_isolated(
     platform: str,
     keyword: str,
@@ -1207,6 +1303,8 @@ def collect_isolated(
     media_types: list[str] | None = None,
     headless: bool = True,
     timeout: int = 900,
+    account: dict[str, Any] | None = None,
+    cancelled: Any = None,
 ) -> list[dict[str, Any]]:
     """在一个独立进程里跑采集。
 
@@ -1224,26 +1322,47 @@ def collect_isolated(
         cmd += ["--media-type", str(m)]
     if not headless:
         cmd.append("--headed")
+    if account:
+        cmd += ["--account-id", str(account.get("id") or "")]
+        cmd += ["--cookie-path", str(account.get("cookie_path") or "")]
     child_env = os.environ.copy()
     child_env["PYTHONIOENCODING"] = "utf-8"
     child_env["PYTHONUTF8"] = "1"
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
         cwd=str(BASE_DIR),
         env=child_env,
     )
-    for line in reversed((proc.stdout or "").splitlines()):
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    out = err = None
+    while True:
+        if cancelled is not None and cancelled():
+            _kill_process_tree(proc)
+            raise SearchCancelled(f"{platform} 采集已被取消")
+        if time.monotonic() >= deadline:
+            _kill_process_tree(proc)
+            try:
+                out, err = proc.communicate(timeout=10)
+            except Exception:
+                out, err = "", ""
+            raise RuntimeError(f"{platform} 采集超时（{int(timeout)}s），已终止整个进程树")
+        try:
+            out, err = proc.communicate(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    for line in reversed((out or "").splitlines()):
         if line.startswith(_MARK):
             payload = json.loads(line[len(_MARK):])
             if payload.get("error"):
                 raise RuntimeError(payload["error"])
             return payload.get("items") or []
-    tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+    tail = (err or out or "").strip().splitlines()[-3:]
     raise RuntimeError(f"采集子进程无有效输出: {' | '.join(tail)[:300]}")
 
 
@@ -1270,6 +1389,9 @@ def search(
     headless: bool = True,
     persist: bool = True,
     isolate: bool = True,
+    accounts: dict[str, Any] | None = None,
+    progress: Any = None,
+    cancelled: Any = None,
 ) -> dict[str, Any]:
     """统一入口：按平台分发采集 → 过滤格式 → 落库。
 
@@ -1282,8 +1404,9 @@ def search(
         if key not in ordered:
             ordered.append(key)
     platforms = ordered
+    accounts = accounts or {}
     result: dict[str, Any] = {"keyword": keyword, "items": [], "errors": {}, "skipped": {}}
-    for platform in platforms:
+    for idx, platform in enumerate(platforms):
         meta = PLATFORM_CAPABILITY.get(platform)
         if not meta:
             result["errors"][platform] = "未知平台"
@@ -1296,7 +1419,10 @@ def search(
         native_error: Exception | None = None
         items: list[dict[str, Any]] = []
         used_public_index = False
-        has_login = platform == "weibo" or _cookie_for(platform) is not None
+        account = accounts.get(platform)
+        has_login = platform == "weibo" or account is not None
+        if progress is not None:
+            progress(int(idx / max(1, len(platforms)) * 99), f"正在采集 {platform}")
 
         if has_login:
             try:
@@ -1304,12 +1430,16 @@ def search(
                     items = collect_weibo(keyword, limit=limit)
                 elif isolate:
                     items = collect_isolated(
-                        platform, keyword, limit=limit, media_types=wanted_types, headless=headless
+                        platform, keyword, limit=limit, media_types=wanted_types,
+                        headless=headless, account=account, cancelled=cancelled,
                     )
                 else:
                     items = collect_via_browser(
-                        platform, keyword, limit=limit, media_types=wanted_types, headless=headless
+                        platform, keyword, limit=limit, media_types=wanted_types,
+                        headless=headless, account=account,
                     )
+            except SearchCancelled:
+                raise
             except Exception as exc:  # 登录态失效应优先尝试公开索引
                 native_error = exc
                 if not public_fallback:
@@ -1344,15 +1474,46 @@ def search(
         if used_public_index and not items:
             result["skipped"][platform] = "未登录时公开索引只提供图片；如需视频请登录后搜索"
             continue
+        if account and items:
+            source_account = str(account.get("name") or account.get("id") or "")
+            for item in items:
+                item["source_account"] = source_account
         if persist:
             upsert_items(items)
         result["items"].extend(items)
+    if progress is not None:
+        progress(100, "采集完成")
     result["total"] = len(result["items"])
     return result
 
 
 # ---------------------------------------------------------------- 下载进素材库
 HUB_DOWNLOAD_DIR = Path(BASE_DIR) / "uploadFile" / "hub"
+
+#: 单文件下载字节上限；0 表示不设限。默认 512MB，防止异常直链把磁盘写满。
+HUB_MAX_DOWNLOAD_BYTES = max(
+    0, int(os.environ.get("FLOWOPS_HUB_MAX_DOWNLOAD_BYTES", "0") or 0)
+) or (512 * 1024 * 1024)
+
+
+def _reject_non_media(path: Path) -> str:
+    """检查下载内容是否像 HTML 错误页/文本而不是媒体文件。
+
+    返回非空字符串表示应丢弃；返回空串表示通过。只读文件头做便宜判断，
+    不把大文件整个读进内存。
+    """
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(64)
+    except OSError:
+        return "无法读取下载内容"
+    stripped = head.lstrip()
+    if not stripped:
+        return "下载内容为空"
+    if stripped.lower().startswith((b"<!doctype", b"<html", b"<?xml", b"<script")):
+        return "响应是 HTML 而不是媒体文件"
+    return ""
+
 
 _EXT_BY_CT = {
     "video/mp4": ".mp4",
@@ -1398,31 +1559,50 @@ def download_item(
         raise ValueError("该条没有可下载的 media_url（平台未回传直链）")
 
     session = requests.Session()
-    resp = session.get(
+    with session.get(
         media_url,
         headers={"User-Agent": _UA, "Referer": row.get("page_url") or media_url},
         stream=True,
         timeout=90,
-    )
-    resp.raise_for_status()
-    ct = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-    ext = _EXT_BY_CT.get(ct)
-    if not ext:
-        guess = Path(media_url.split("?")[0]).suffix.lower()
-        ext = guess if guess in (".mp4", ".jpg", ".jpeg", ".png", ".webp", ".heic") else (
-            ".mp4" if row.get("media_type") == MEDIA_VIDEO else ".jpg"
-        )
+    ) as resp:
+        resp.raise_for_status()
+        content_length = str(resp.headers.get("content-length") or "")
+        if content_length.isdigit() and int(content_length) > HUB_MAX_DOWNLOAD_BYTES:
+            raise ValueError(f"下载文件超过大小上限（{HUB_MAX_DOWNLOAD_BYTES} 字节）")
+        ct = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        ext = _EXT_BY_CT.get(ct)
+        if not ext:
+            guess = Path(media_url.split("?")[0]).suffix.lower()
+            ext = guess if guess in (".mp4", ".jpg", ".jpeg", ".png", ".webp", ".heic") else (
+                ".mp4" if row.get("media_type") == MEDIA_VIDEO else ".jpg"
+            )
 
-    out_dir = HUB_DOWNLOAD_DIR / platform
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stem = _safe_name(row.get("title"), f"{platform}_{item_id}")
-    path = out_dir / f"{stem}_{item_id[-8:]}{ext}"
-    size = 0
-    with open(path, "wb") as fh:
-        for chunk in resp.iter_content(1024 * 256):
-            if chunk:
-                fh.write(chunk)
-                size += len(chunk)
+        out_dir = HUB_DOWNLOAD_DIR / platform
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = _safe_name(row.get("title"), f"{platform}_{item_id}")
+        path = out_dir / f"{stem}_{item_id[-8:]}{ext}"
+        part_path = out_dir / f".{path.name}.part"
+        size = 0
+        try:
+            with open(part_path, "wb") as fh:
+                for chunk in resp.iter_content(1024 * 256):
+                    if chunk:
+                        size += len(chunk)
+                        if size > HUB_MAX_DOWNLOAD_BYTES:
+                            raise ValueError(f"下载文件超过大小上限（{HUB_MAX_DOWNLOAD_BYTES} 字节）")
+                        fh.write(chunk)
+            if size == 0:
+                raise ValueError("下载内容为空")
+            reject = _reject_non_media(part_path)
+            if reject:
+                raise ValueError(reject)
+            os.replace(part_path, path)
+        except Exception:
+            try:
+                part_path.unlink()
+            except OSError:
+                pass
+            raise
     md5 = material_ops.file_md5(path)
     tag_text = ",".join(t for t in (tags, "hub", platform, row.get("keyword") or "") if t)
     material_id = material_ops.record_upload(
@@ -1450,6 +1630,23 @@ def download_item(
 # ------------------------------------------------------------------ Flask 挂载
 def register(app) -> None:
     from flask import jsonify, request
+    import task_jobs
+
+    @task_jobs.runner("hub.search")
+    def _run_hub_search(params, progress, cancelled):
+        try:
+            return search(
+                params.get("keyword", ""),
+                platforms=params.get("platforms"),
+                media_types=params.get("media_types"),
+                limit=int(params.get("limit") or 0),
+                headless=bool(params.get("headless", True)),
+                accounts=params.get("accounts") or {},
+                progress=progress,
+                cancelled=cancelled,
+            )
+        except SearchCancelled as exc:
+            raise task_jobs.TaskCancelled() from exc
 
     @app.route("/hub/platforms", methods=["GET"])
     def hub_platforms():
@@ -1457,7 +1654,7 @@ def register(app) -> None:
         data: dict[str, Any] = {}
         for key, meta in PLATFORM_CAPABILITY.items():
             item = dict(meta)
-            item["has_account"] = _cookie_for(key) is not None
+            item["has_account"] = _any_account_in_scope(key)
             data[key] = item
         return jsonify({"code": 200, "data": data, "msg": None})
 
@@ -1474,19 +1671,38 @@ def register(app) -> None:
         if isinstance(media_types, str):
             media_types = [m for m in media_types.split(",") if m]
         if not platforms and isinstance(media_types, dict):
-            # 只给了 {平台: [格式]} 时，平台从它的 key 推出来
             platforms = list(media_types.keys())
+        platforms = [normalize_platform(p) for p in (platforms or [])]
+
+        raw_accounts = data.get("accounts") or data.get("accountMap") or {}
+        if isinstance(raw_accounts, (int, str)):
+            raw_accounts = {platforms[0]: raw_accounts} if platforms else {}
+        accounts: dict[str, Any] = {}
+        for platform in platforms:
+            meta = PLATFORM_CAPABILITY.get(platform)
+            if not meta or not meta.get("need_login"):
+                continue
+            account = resolve_account(platform, raw_accounts.get(platform))
+            if account is None and platform not in PUBLIC_IMAGE_SEARCH_DOMAINS:
+                return jsonify({
+                    "code": 400,
+                    "msg": f"{platform} 需要指定一个可用账号（未登录且无公开索引兜底）",
+                }), 400
+            if account is not None:
+                accounts[platform] = account
+
         try:
-            res = search(
-                keyword,
-                platforms=platforms,
-                media_types=media_types,
-                limit=int(data.get("limit") or 0),
-                headless=bool(data.get("headless", True)),
-            )
+            task = task_jobs.submit("hub.search", {
+                "keyword": keyword,
+                "platforms": platforms,
+                "media_types": media_types,
+                "limit": int(data.get("limit") or 0),
+                "headless": bool(data.get("headless", True)),
+                "accounts": accounts,
+            })
         except Exception as exc:
             return jsonify({"code": 500, "msg": f"{type(exc).__name__}: {exc}"}), 500
-        return jsonify({"code": 200, "data": res, "msg": None})
+        return jsonify({"code": 200, "data": {"taskId": task["id"]}, "msg": None})
 
     @app.route("/hub/items", methods=["GET"])
     def hub_items():
@@ -1743,6 +1959,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--limit", type=int, default=0, help="0 = 不设上限，滚到底")
     sp.add_argument("--headed", action="store_true", help="显示浏览器窗口（首次调试用）")
     sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.add_argument("--account-id", default=None, help="采集账号 id（登录型平台需要；缺省不自动挑选）")
 
     cp = sub.add_parser("collect", help="单平台采集（内部用，独立进程）")
     cp.add_argument("--platform", required=True)
@@ -1751,6 +1968,8 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--limit", type=int, default=0, help="0 = 不设上限，滚到底")
     cp.add_argument("--headed", action="store_true")
     cp.add_argument("--json", action="store_true")
+    cp.add_argument("--account-id", default=None, help="采集账号 id")
+    cp.add_argument("--cookie-path", default=None, help="采集账号凭据路径（内部用）")
 
     args = parser.parse_args(argv)
     if args.cmd == "selftest":
@@ -1758,12 +1977,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "collect":
         try:
+            account = None
+            if args.account_id or args.cookie_path:
+                account = {
+                    "id": int(args.account_id or 0),
+                    "cookie_path": args.cookie_path or "",
+                }
             items = collect_via_browser(
                 args.platform,
                 args.keyword,
                 limit=args.limit,
                 media_types=args.media_type,
                 headless=not args.headed,
+                account=account,
             )
             print(_MARK + json.dumps(
                 {"items": items, "error": "", "note": LAST_OPEN_NOTE}, ensure_ascii=True))
@@ -1775,12 +2001,20 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
 
+    accounts: dict[str, Any] = {}
+    if getattr(args, "account_id", None):
+        for platform in (args.platform or []):
+            key = normalize_platform(platform)
+            acc = resolve_account(key, args.account_id)
+            if acc is not None:
+                accounts[key] = acc
     res = search(
         args.keyword,
         platforms=args.platform,
         media_types=args.media_type,
         limit=args.limit,
         headless=not args.headed,
+        accounts=accounts,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

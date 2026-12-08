@@ -43,6 +43,28 @@
         <span class="filter-hint">0 = 不设上限，滚到底</span>
       </div>
 
+      <div v-if="loginRequiredPlatforms.length" class="account-row">
+        <span class="filter-label">采集账号</span>
+        <div v-for="p in loginRequiredPlatforms" :key="p.key" class="account-picker">
+          <span class="account-platform">{{ p.name }}</span>
+          <el-select
+            v-model="selectedAccounts[p.key]"
+            placeholder="选择账号"
+            clearable
+            filterable
+            style="width: 190px"
+          >
+            <el-option
+              v-for="acc in accountsByPlatform(p.key)"
+              :key="acc.id"
+              :label="accountLabel(acc)"
+              :value="Number(acc.id)"
+            />
+          </el-select>
+        </div>
+        <span class="filter-hint">未选账号的平台将走公开图片索引（仅图片）</span>
+      </div>
+
       <el-alert
         v-if="unsupportedNote"
         :title="unsupportedNote"
@@ -195,6 +217,8 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { hubApi } from '@/api/hub'
+import { useAccountStore } from '@/stores/account'
+import { waitForTask } from '@/api/task'
 
 const tab = ref('search')
 const keyword = ref('漓江')
@@ -215,6 +239,12 @@ const errors = ref({})
 const skipped = ref({})
 const lastRun = ref('')
 
+const accountStore = useAccountStore()
+const selectedAccounts = ref({})
+
+// hub 平台 key -> 账号平台 type（与 account_store.PLATFORMS 对齐）
+const HUB_ACCOUNT_TYPE = { douyin: 3, xiaohongshu: 1, kuaishou: 4, weibo: 5, tencent: 2 }
+
 const libKeyword = ref('')
 const libPlatforms = ref([])
 const libMediaTypes = ref([])
@@ -234,6 +264,20 @@ const errorText = computed(() => {
 
 const selectedCount = computed(() => selected.value.length)
 const allSelected = computed(() => results.value.length > 0 && selected.value.length === results.value.length)
+
+const loginRequiredPlatforms = computed(() =>
+  platformList.value.filter((p) => p.supported && p.need_login)
+)
+
+function accountsByPlatform(key) {
+  const type = HUB_ACCOUNT_TYPE[key]
+  if (!type) return []
+  return accountStore.accounts.filter((acc) => Number(acc.type) === type)
+}
+
+function accountLabel(acc) {
+  return acc.name || acc.identity || `账号 ${acc.id}`
+}
 
 function platformLabel(key) {
   const found = platformList.value.find((p) => p.key === key)
@@ -297,8 +341,8 @@ async function doSearch() {
     ElMessage.warning('先输入关键词')
     return
   }
-  if (!platforms.value.length && !mediaTypes.value.length) {
-    ElMessage.warning('至少选一个平台和一个格式')
+  if (!platforms.value.length) {
+    ElMessage.warning('至少选择一个平台')
     return
   }
   searching.value = true
@@ -306,11 +350,27 @@ async function doSearch() {
   errors.value = {}
   skipped.value = {}
   try {
+    const accounts = {}
+    loginRequiredPlatforms.value.forEach((p) => {
+      if (!platforms.value.includes(p.key)) return
+      const id = selectedAccounts.value[p.key]
+      if (id) accounts[p.key] = Number(id)
+    })
     const payload = { keyword: kw, platforms: platforms.value, limit: limit.value }
     if (mediaTypes.value.length) payload.mediaTypes = mediaTypes.value
+    if (Object.keys(accounts).length) payload.accounts = accounts
     const started = Date.now()
     const res = await hubApi.search(payload)
-    const body = res.data || {}
+    const taskId = res.data?.taskId
+    if (!taskId) throw new Error('后台没有返回任务 ID')
+    const body = await waitForTask(taskId, {
+      timeout: 900000,
+      onUpdate: (task) => {
+        if (task && typeof task.progress === 'number') {
+          lastRun.value = `正在采集 ${task.progress}%`
+        }
+      }
+    })
     results.value = body.items || []
     errors.value = body.errors || {}
     skipped.value = body.skipped || {}
@@ -407,6 +467,7 @@ async function downloadOne(row) {
 
 onMounted(async () => {
   await loadPlatforms()
+  await accountStore.loadAccounts()
   await loadLibrary()
 })
 </script>
@@ -451,6 +512,22 @@ onMounted(async () => {
 .filter-hint {
   color: #9aa0aa;
   font-size: 12px;
+}
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.account-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.account-platform {
+  color: #5c6270;
+  font-size: 13px;
 }
 .lib-pager {
   margin-top: 14px;

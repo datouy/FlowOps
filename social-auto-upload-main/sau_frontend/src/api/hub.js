@@ -6,7 +6,7 @@ export const hubApi = {
   platforms: () => http.get('/hub/platforms'),
 
   // 联网采集：mediaTypes 支持 { 平台: ['video'|'image'] }，一次表达分平台筛选
-  search: (payload) => http.post('/hub/search', payload, { timeout: 600000 }),
+  search: (payload) => http.post('/hub/search', payload),
 
   // 库里已有结果，按关键词 / 平台 / 格式筛选
   items: (params = {}) => http.get('/hub/items', params),
