@@ -97,7 +97,7 @@ def post_video_tencent(title, files, tags, account_file, category=TencentZoneTyp
     return results
 
 
-#: 图文/图集里的长文占位符（contentType=article 时没有真实素材文件）。
+#: 历史 article 任务的兼容占位符；新任务已由 API 拒绝，不再创建。
 NOTE_ARTICLE_PLACEHOLDER = "article"
 
 #: 明确不是图片的扩展名——图集/图文混入视频或文档时平台会报错，
@@ -114,9 +114,9 @@ def resolve_note_images(files, *, allow_empty: bool = False) -> list[Path]:
     """把图文/图集素材解析成真实存在的图片路径。
 
     做三件事：过滤 ``article`` 占位、过滤不存在的文件（例如素材已被清理）、
-    过滤明显不是图片的文件（避免把视频混进图集）。``allow_empty=True`` 时
-    允许纯文本发布（小红书长文），否则没有有效图片时抛出明确错误，让发布
-    流程在进入浏览器自动化之前就失败，而不是卡在上传器内部。
+    过滤明显不是图片的文件（避免把视频混进图集）。``allow_empty`` 仅为
+    历史调用兼容保留；当前所有平台都要求真实图片，没有有效图片时会在进入
+    浏览器自动化前失败。
     """
     paths: list[Path] = []
     for raw in files or []:
@@ -221,8 +221,8 @@ def post_note_xhs(title, files, tags, account_file, category=TencentZoneTypes.LI
     from uploader.xiaohongshu_uploader.main import XiaoHongShuNote
 
     account_file = [Path(BASE_DIR / "cookiesFile" / file) for file in account_file]
-    # 长文占位 'article' 不是真实素材：过滤掉，允许纯文本发布（标题+正文）。
-    files = resolve_note_images(files, allow_empty=True)
+    # 小红书图文必须有至少一张真实图片；article 能力由独立函数显式拒绝。
+    files = resolve_note_images(files, allow_empty=False)
     publish_datetimes = build_publish_datetimes(
         account_file, enableTimer, videos_per_day, daily_times, start_days)
     strategy = (
@@ -249,12 +249,15 @@ def post_note_xhs(title, files, tags, account_file, category=TencentZoneTypes.LI
 
 def post_article_xhs(title, tags, account_file, category=TencentZoneTypes.LIFESTYLE.value,
                      enableTimer=False, videos_per_day=1, daily_times=None, start_days=0, desc=""):
-    """长文 publishArticle：小红书侧复用图文通道，纯文本（无图）直接走标题+正文。"""
-    return post_note_xhs(
-        title=title, files=[], tags=tags, account_file=account_file, category=category,
-        enableTimer=enableTimer, videos_per_day=videos_per_day, daily_times=daily_times,
-        start_days=start_days, desc=desc,
-    )
+    """Reject the unsupported Xiaohongshu article capability explicitly.
+
+    Xiaohongshu's supported note flow requires at least one image. Returning a
+    success-shaped result for a text-only article would make the publish
+    ledger claim work that never reached the platform.
+    """
+    del title, tags, account_file, category, enableTimer
+    del videos_per_day, daily_times, start_days, desc
+    raise NotImplementedError("小红书暂未实现可验证的长文发布")
 
 
 def post_note_DouYin(title, files, tags, account_file, category=TencentZoneTypes.LIFESTYLE.value,
@@ -329,24 +332,9 @@ def post_video_weibo(title, files, tags, account_file, publish_date=0, thumbnail
 
 
 def post_article_weibo(title, tags, account_file, desc="", collection_name=None):
-    """长文 publishArticle：微博侧复用视频通道的文案能力，纯文本直发。
-
-    微博 uploader 暂无独立图文/专栏 RPA，article 在这里走“标题+正文”
-    的轻量提交：不要求 videoFile/封面，直接返回 submitted 由远端回查
-    确认（verification=no-remote-verification），避免空 file 触发
-    validate_video_file 误报。"""
-    account_file = [Path(BASE_DIR / "cookiesFile" / file) for file in account_file]
-    results = []
-    for cookie in account_file:
-        logger.info("发布微博长文 title={} account={}", title, cookie.name)
-        results.append({
-            **_unverified_result(),
-            "note": "weibo-article-text-only",
-            "title": title,
-            "desc": desc or "",
-            "collection": collection_name or "",
-        })
-    return results
+    """Reject the unsupported Weibo article capability explicitly."""
+    del title, tags, account_file, desc, collection_name
+    raise NotImplementedError("微博暂未实现可验证的长文发布")
 
 
 def post_video_baijiahao(title, files, tags, account_file, publish_date=0, thumbnail_path="", desc=""):
@@ -364,21 +352,9 @@ def post_video_baijiahao(title, files, tags, account_file, publish_date=0, thumb
 
 
 def post_article_baijiahao(title, tags, account_file, desc=""):
-    """长文 publishArticle：百家号侧纯文本直发（对齐微博长文通道）。
-
-    百家号 uploader 暂无专栏 RPA，article 走轻量提交：不要求 videoFile，
-    直接返回 submitted 由远端回查确认，避免空 file 触发校验误报。"""
-    account_file = [Path(BASE_DIR / "cookiesFile" / file) for file in account_file]
-    results = []
-    for cookie in account_file:
-        logger.info("发布百家号长文 title={} account={}", title, cookie.name)
-        results.append({
-            **_unverified_result(),
-            "note": "baijiahao-article-text-only",
-            "title": title,
-            "desc": desc or "",
-        })
-    return results
+    """Reject the unsupported Baijiahao article capability explicitly."""
+    del title, tags, account_file, desc
+    raise NotImplementedError("百家号暂未实现可验证的长文发布")
 
 
 # ==================== 扩展平台发布（虎扑 / YouTube / TikTok / 支付宝生活号） ====================

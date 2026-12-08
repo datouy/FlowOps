@@ -8,6 +8,7 @@ from collections import defaultdict
 from flask import jsonify
 
 import publish_jobs
+from myUtils.platform_registry import PLATFORM_NAMES
 
 DEFAULTS = {
     "小红书": [11, 19, 21],
@@ -16,8 +17,11 @@ DEFAULTS = {
     "快手": [12, 19, 21],
     "微博": [9, 12, 20],
     "百家号": [8, 12, 18],
+    "虎扑": [12, 18, 21],
+    "YouTube": [12, 18, 21],
+    "TikTok": [12, 18, 21],
+    "支付宝生活号": [11, 18, 21],
 }
-NAMES = {1: "小红书", 2: "视频号", 3: "抖音", 4: "快手", 5: "微博", 6: "百家号", 7: "虎扑", 8: "YouTube", 9: "TikTok", 10: "支付宝生活号"}
 
 
 def _hour(value):
@@ -49,13 +53,13 @@ def suggestions():
         scores[int(row["platform"] or 0)][hour] += weight
 
     result = []
-    for platform, name in NAMES.items():
+    for platform, name in PLATFORM_NAMES.items():
         ranked = sorted(scores.get(platform, {}).items(), key=lambda x: x[1], reverse=True)
         if ranked:
             times = [f"{h:02d}:00" for h, _ in ranked[:3]]
             source = "history"
         else:
-            times = [f"{h:02d}:00" for h in DEFAULTS[name]]
+            times = [f"{h:02d}:00" for h in DEFAULTS.get(name, [12, 18, 21])]
             source = "default"
         result.append({"platform": platform, "name": name, "times": times, "source": source})
 

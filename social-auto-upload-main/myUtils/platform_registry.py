@@ -28,7 +28,9 @@ PLATFORM_META: dict[int, dict[str, Any]] = {
         # 能否在发布后回查平台作品状态（只有回查到 published/success 才算成功）
         "verification_supported": True,
         "supports_image_text": True,
-        "supports_article": True,
+        # 上游小红书只提供视频和图片笔记，图片笔记要求至少一张图片。
+        # 当前仓库没有可验证的纯文本长文适配器，不能对外声明支持。
+        "supports_article": False,
         "supports_remote_manage": True,
         "title_max": 30,
         "tags_max": 10,
@@ -79,7 +81,8 @@ PLATFORM_META: dict[int, dict[str, Any]] = {
         "supports_draft": False,
         "verification_supported": False,
         "supports_image_text": False,
-        "supports_article": True,
+        # 当前微博适配器只实现视频发布；长文不能仅靠本地构造 submitted。
+        "supports_article": False,
         "supports_remote_manage": False,
         "title_max": 30,
         "tags_max": 8,
@@ -91,7 +94,8 @@ PLATFORM_META: dict[int, dict[str, Any]] = {
         "supports_draft": False,
         "verification_supported": False,
         "supports_image_text": False,
-        "supports_article": True,
+        # 当前百家号适配器只实现视频发布；长文不能仅靠本地构造 submitted。
+        "supports_article": False,
         "supports_remote_manage": False,
         "title_max": 30,
         "tags_max": 8,
@@ -232,7 +236,17 @@ def supports_api_publish(platform_type: int) -> bool:
 
 def _publish_xhs(**kw):
     from myUtils.postVideo import post_video_xhs
-    if kw.get("contentType") in ("image-text", "article"):
+    if kw.get("contentType") == "article":
+        from myUtils.postVideo import post_article_xhs
+
+        return post_article_xhs(
+            title=kw["title"], tags=kw["tags"],
+            account_file=kw["account_list"], category=kw.get("category"),
+            enableTimer=kw.get("enableTimer"), videos_per_day=kw.get("videosPerDay") or 1,
+            daily_times=kw.get("dailyTimes"), start_days=kw.get("startDays") or 0,
+            desc=kw.get("desc", ""),
+        )
+    if kw.get("contentType") == "image-text":
         from myUtils.postVideo import post_note_xhs
 
         return post_note_xhs(

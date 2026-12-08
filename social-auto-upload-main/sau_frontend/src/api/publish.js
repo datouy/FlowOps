@@ -1,6 +1,7 @@
 import { http } from '@/utils/request'
 
 export const publishApi = {
+  getPlatforms: () => http.get('/api/v2/platforms'),
   checkCompliance: payload => http.post('/compliance/check', payload),
   submit: payload => http.post('/postVideo', payload),
   getPendingVerify: () => http.get('/verify/pending', null, { silent: true }),

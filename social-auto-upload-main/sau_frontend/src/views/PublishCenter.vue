@@ -304,7 +304,7 @@
           <!-- 平台选择 -->
           <div class="platform-section">
             <h3>平台</h3>
-            <el-radio-group v-model="tab.selectedPlatform" class="platform-radios">
+            <el-radio-group v-model="tab.selectedPlatform" class="platform-radios" @change="handlePlatformChange(tab)">
               <el-radio 
                 v-for="platform in platforms" 
                 :key="platform.key"
@@ -333,10 +333,10 @@
           </div>
 
           <!-- 草稿选项 (仅在视频号可见) -->
-          <div v-if="tab.selectedPlatform === 2" class="draft-section">
+          <div v-if="platformSupports(tab.selectedPlatform, 'supportsDraft')" class="draft-section">
             <el-checkbox
               v-model="tab.isDraft"
-              label="视频号仅保存草稿(用手机发布)"
+              :label="`${platformName(tab.selectedPlatform)}仅保存草稿(用手机发布)`"
               class="draft-checkbox"
             />
           </div>
@@ -384,7 +384,7 @@
               type="textarea"
               :rows="5"
               placeholder="请输入正文描述"
-              maxlength="1000"
+              :maxlength="descriptionMaxLength(tab)"
               show-word-limit
               class="title-input"
             />
@@ -499,7 +499,7 @@
             <h3>团队审核</h3>
             <span class="section-note">是否需要审核由服务端按当前角色和团队策略决定；客户端开关不参与授权判断。</span>
           </div>
-          <div class="schedule-section">
+          <div v-if="platformSupports(tab.selectedPlatform, 'supportsTimer')" class="schedule-section">
             <h3>定时发布</h3>
             <div class="schedule-controls">
               <el-switch
@@ -627,6 +627,14 @@ import { Upload, Plus, Close, Folder, WarningFilled, Check, InfoFilled } from '@
 import { useRoute } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
 import { useAppStore } from '@/stores/app'
+import {
+  normalizePlatformCatalog,
+  platformDescMax,
+  platformName as catalogPlatformName,
+  platformSupports as catalogPlatformSupports,
+  platformTagsMax,
+  platformTitleMax
+} from '@/utils/platformCatalog'
 import { materialApi } from '@/api/material'
 import { publishApi } from '@/api/publish'
 import { API_BASE, authHeaders } from '@/config'
@@ -649,9 +657,9 @@ const appStore = useAppStore()
 // ---- 从其他页面带入文案预填（内容生成→一键去发布）----
 const route = useRoute()
 
-// 按目标平台裁剪标题到合规长度（与后端 compliance.PLATFORM_RULES 一致）
+// 按后端平台目录下发的标题限制裁剪，避免前端再维护一份规则。
 function fitTitle(text, platformKey) {
-  const max = PLATFORM_TITLE_MAX[platformKey] || 30
+  const max = platformTitleMax(platforms.value, platformKey)
   const value = String(text || '').trim()
   if (value.length <= max) return value
   return value.slice(0, max)
@@ -659,7 +667,15 @@ function fitTitle(text, platformKey) {
 
 // 标题输入框的字数上限随平台变化
 function titleMaxLength(tab) {
-  return PLATFORM_TITLE_MAX[tab?.selectedPlatform] || 30
+  return platformTitleMax(platforms.value, tab?.selectedPlatform)
+}
+
+function descriptionMaxLength(tab) {
+  return platformDescMax(platforms.value, tab?.selectedPlatform)
+}
+
+function topicLimit(tab) {
+  return platformTagsMax(platforms.value, tab?.selectedPlatform)
 }
 
 function applyRoutePrefill() {
@@ -668,8 +684,11 @@ function applyRoutePrefill() {
     const tab = tabs[0] || (tabs[0] = makeNewTab())
     // 先解析平台，才能按该平台的标题上限裁剪标题
     if (q.platform) {
-      const p = platforms.find(p => p.name === q.platform)
-      if (p) tab.selectedPlatform = p.key
+      const p = platforms.value.find(p => p.name === q.platform)
+      if (p) {
+        tab.selectedPlatform = p.key
+        handlePlatformChange(tab)
+      }
     }
     // 标题与正文分开承载：正文再长也不会撑爆标题字数上限
     if (q.title) tab.title = fitTitle(q.title, tab.selectedPlatform)
@@ -677,8 +696,6 @@ function applyRoutePrefill() {
     if (q.tags) tab.selectedTopics = String(q.tags).split(',').map(t => t.trim()).filter(Boolean)
   }
 }
-
-onActivated(applyRoutePrefill)
 
 // 上传相关状态
 const uploadOptionsVisible = ref(false)
@@ -695,47 +712,52 @@ const materials = computed(() => appStore.materials)
 const batchPublishing = ref(false)
 
 // 平台列表 - 对应后端type字段
-const platforms = [
-  { key: 3, name: '抖音' },
-  { key: 4, name: '快手' },
-  { key: 2, name: '视频号' },
-  { key: 1, name: '小红书' },
-  { key: 5, name: '微博' },
-  { key: 6, name: '百家号' },
-  { key: 7, name: '虎扑' },
-  { key: 8, name: 'YouTube' },
-  { key: 9, name: 'TikTok' },
-  { key: 10, name: '支付宝生活号' }
-]
+const platforms = ref([])
+let platformLoadPromise = null
 
-// 支持图文发布的平台（必须与后端 myUtils/platform_registry.py 保持一致）
-const IMAGE_TEXT_PLATFORMS = [1, 2, 3]
+async function loadPlatforms() {
+  if (platforms.value.length) return platforms.value
+  if (platformLoadPromise) return platformLoadPromise
+  platformLoadPromise = publishApi.getPlatforms()
+    .then(response => {
+      platforms.value = normalizePlatformCatalog(response.data?.items)
+      return platforms.value
+    })
+    .catch(error => {
+      console.error('加载平台能力失败:', error)
+      platforms.value = []
+      return platforms.value
+    })
+    .finally(() => {
+      platformLoadPromise = null
+    })
+  return platformLoadPromise
+}
 
 function supportsImageText(platformKey) {
-  return IMAGE_TEXT_PLATFORMS.includes(Number(platformKey))
+  return catalogPlatformSupports(platforms.value, platformKey, 'supportsImageText')
 }
 
 function platformName(platformKey) {
-  return platforms.find(item => item.key === Number(platformKey))?.name || '平台'
+  return catalogPlatformName(platforms.value, platformKey)
+}
+
+function platformSupports(platformKey, capability) {
+  return catalogPlatformSupports(platforms.value, platformKey, capability)
+}
+
+function handlePlatformChange(tab) {
+  if (!tab) return
+  if (!supportsImageText(tab.selectedPlatform)) tab.contentType = 'video'
+  if (!platformSupports(tab.selectedPlatform, 'supportsDraft')) tab.isDraft = false
+  if (!platformSupports(tab.selectedPlatform, 'supportsTimer')) tab.scheduleEnabled = false
+  tab.desc = String(tab.desc || '').slice(0, descriptionMaxLength(tab))
+  tab.selectedTopics = (tab.selectedTopics || []).slice(0, topicLimit(tab))
 }
 
 // 当前标签页是否处于图文模式
 function isImageText(tab) {
   return Boolean(tab) && tab.contentType === 'image-text' && supportsImageText(tab.selectedPlatform)
-}
-
-// 各平台标题字数上限，必须与后端 compliance.PLATFORM_RULES 保持一致
-const PLATFORM_TITLE_MAX = {
-  1: 30, // 小红书
-  2: 30, // 视频号
-  3: 55, // 抖音
-  4: 30, // 快手
-  5: 30, // 微博
-  6: 30, // 百家号
-  7: 40, // 虎扑
-  8: 100, // YouTube
-  9: 100, // TikTok
-  10: 30 // 支付宝生活号
 }
 
 const defaultTabInit = {
@@ -745,7 +767,7 @@ const defaultTabInit = {
   displayFileList: [], // 用于显示的文件列表
   selectedAccounts: [], // 选中的账号ID列表
   selectedPlatform: 1, // 选中的平台（单选）
-  contentType: 'video', // 视频号支持 video / image-text
+  contentType: 'video', // 平台能力允许时可切换为 image-text
   title: '',
   desc: '', // 正文描述（与标题分开，避免 AI 长文案撑爆标题上限）
   productLink: '', // 商品链接
@@ -1017,6 +1039,10 @@ const addCustomTopic = () => {
     return
   }
   if (currentTab.value && !currentTab.value.selectedTopics.includes(topic)) {
+    if (currentTab.value.selectedTopics.length >= topicLimit(currentTab.value)) {
+      ElMessage.warning(`当前平台最多添加 ${topicLimit(currentTab.value)} 个话题`)
+      return
+    }
     currentTab.value.selectedTopics.push(topic)
     const matchedTopic = douyinTopicResults.value.find(item => item.name === topic)
     if (matchedTopic) rememberTopicStat(currentTab.value, topic, matchedTopic.viewCount)
@@ -1039,6 +1065,10 @@ const toggleDouyinTopic = (item) => {
     if (currentTab.value.topicStats) delete currentTab.value.topicStats[topic]
     return
   }
+  if (currentTab.value.selectedTopics.length >= topicLimit(currentTab.value)) {
+    ElMessage.warning(`当前平台最多添加 ${topicLimit(currentTab.value)} 个话题`)
+    return
+  }
   currentTab.value.selectedTopics.push(topic)
   rememberTopicStat(currentTab.value, topic, item.viewCount)
 }
@@ -1052,6 +1082,10 @@ const toggleRecommendedTopic = (topic) => {
     currentTab.value.selectedTopics.splice(index, 1)
     if (currentTab.value.topicStats) delete currentTab.value.topicStats[topic]
   } else {
+    if (currentTab.value.selectedTopics.length >= topicLimit(currentTab.value)) {
+      ElMessage.warning(`当前平台最多添加 ${topicLimit(currentTab.value)} 个话题`)
+      return
+    }
     currentTab.value.selectedTopics.push(topic)
   }
 }
@@ -1492,8 +1526,16 @@ const startVerifyPoll = () => {
   scheduleVerifyPoll()
 }
 
-onMounted(startVerifyPoll)
-onActivated(startVerifyPoll)
+onMounted(async () => {
+  startVerifyPoll()
+  await loadPlatforms()
+  applyRoutePrefill()
+})
+onActivated(async () => {
+  startVerifyPoll()
+  await loadPlatforms()
+  applyRoutePrefill()
+})
 onDeactivated(() => {
   stopVerifyPoll()
   stopDouyinTopicSearch()

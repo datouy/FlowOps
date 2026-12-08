@@ -7,7 +7,7 @@
           <el-input
             id="post-title"
             v-model="draft.title"
-            maxlength="120"
+            :maxlength="mainTitleLimit"
             show-word-limit
             placeholder="内容标题"
           />
@@ -17,7 +17,7 @@
             v-model="draft.body"
             type="textarea"
             :rows="7"
-            maxlength="4000"
+            :maxlength="mainBodyLimit"
             show-word-limit
             placeholder="写下这条内容"
           />
@@ -94,49 +94,65 @@
         <section v-if="selectedPlatforms.length" class="editor-block">
           <div class="block-heading">
             <span>平台覆盖</span>
-            <button type="button" class="quiet-action" @click="toggleAdvanced = !toggleAdvanced">
-              {{ toggleAdvanced ? '收起' : '展开' }}
+            <button type="button" class="quiet-action" @click="toggleAdvancedPanel">
+              {{ advancedOpen ? '收起' : '展开' }}
             </button>
           </div>
-          <div class="platform-overrides">
-            <button
-              v-for="platform in selectedPlatforms"
-              :key="platform.key"
-              type="button"
-              class="platform-choice"
-              :class="{ active: activePlatform === platform.key, overridden: hasOverride(platform.key) }"
-              @click="activePlatform = platform.key"
-            >
-              {{ platform.label }}
-              <span>{{ hasOverride(platform.key) ? '已覆盖' : '主内容' }}</span>
-            </button>
-          </div>
+            <div class="platform-overrides">
+              <button
+                v-for="platform in selectedPlatforms"
+                :key="platform.key"
+                type="button"
+                class="platform-choice"
+                :class="{ active: activePlatform === platform.key, overridden: hasOverride(platform.key) }"
+                @click="activePlatform = platform.key"
+              >
+                {{ platform.label }}
+                <span>{{ hasOverride(platform.key) ? '已覆盖' : '主内容' }}</span>
+              </button>
+            </div>
 
-          <div v-if="toggleAdvanced && activePlatform" class="override-editor">
-            <div class="override-head">
-              <span>{{ activePlatformLabel }}预览内容</span>
-              <el-switch
-                :model-value="hasOverride(activePlatform)"
-                active-text="独立文案"
-                @change="toggleOverride(activePlatform, $event)"
+            <div v-if="advancedOpen && activePlatform" class="override-editor">
+              <div class="override-head">
+                <span>{{ activePlatformLabel }}预览内容</span>
+                <el-switch
+                  :model-value="hasOverride(activePlatform)"
+                  active-text="独立文案"
+                  @change="toggleOverride(activePlatform, $event)"
+                />
+              </div>
+              <template v-if="hasOverride(activePlatform)">
+                <el-input
+                  v-model="overrides[activePlatform].title"
+                  :maxlength="titleLimitFor(activePlatform)"
+                  show-word-limit
+                  placeholder="平台标题"
+                />
+                <el-input
+                  v-model="overrides[activePlatform].body"
+                  type="textarea"
+                  :rows="4"
+                  :maxlength="bodyLimitFor(activePlatform)"
+                  show-word-limit
+                  placeholder="平台正文"
+                />
+                <el-input
+                  v-model="overrides[activePlatform].tagsText"
+                  :placeholder="`平台话题，最多 ${tagsLimitFor(activePlatform)} 个`"
+                />
+              </template>
+              <el-date-picker
+                v-if="hasOverride(activePlatform) && platformAllowsTimer(activePlatform)"
+                v-model="overrides[activePlatform].scheduledAt"
+                type="datetime"
+                value-format="YYYY-MM-DD HH:mm"
+                placeholder="仅为此平台排期"
+                clearable
               />
             </div>
-            <template v-if="hasOverride(activePlatform)">
-              <el-input v-model="overrides[activePlatform].title" placeholder="平台标题" />
-              <el-input v-model="overrides[activePlatform].body" type="textarea" :rows="4" placeholder="平台正文" />
-              <el-input v-model="overrides[activePlatform].tagsText" placeholder="平台话题" />
-            </template>
-            <el-date-picker
-              v-model="overrides[activePlatform].scheduledAt"
-              type="datetime"
-              value-format="YYYY-MM-DD HH:mm"
-              placeholder="仅为此平台排期"
-              clearable
-            />
-          </div>
         </section>
 
-        <section class="editor-block editor-block--compact">
+        <section v-if="canScheduleAny" class="editor-block editor-block--compact">
           <div class="publish-options">
             <span class="policy-note">审核要求由服务端按角色和团队策略确定</span>
             <el-switch v-model="draft.scheduleEnabled" active-text="定时发布" />
@@ -147,6 +163,7 @@
               value-format="YYYY-MM-DD HH:mm"
               placeholder="发布时间"
             />
+            <span v-if="hasNonSchedulingPlatform" class="policy-note">不支持定时的平台将立即发布</span>
           </div>
         </section>
       </main>
@@ -198,28 +215,32 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { materialApi } from '@/api/material'
 import { opsApi } from '@/api/ops'
+import { publishApi } from '@/api/publish'
 import { useAccountStore } from '@/stores/account'
 import { useUserStore } from '@/stores/user'
+import { normalizePlatformCatalog, resolvePlatformKey } from '@/utils/platformCatalog'
 
 const route = useRoute()
 const router = useRouter()
 const accountStore = useAccountStore()
 const userStore = useUserStore()
-const platforms = [
-  { key: 'douyin', type: 3, label: '抖音', accountLabel: '抖音' },
-  { key: 'xiaohongshu', type: 1, label: '小红书', accountLabel: '小红书' },
-  { key: 'channels', type: 2, label: '视频号', accountLabel: '视频号' },
-  { key: 'kuaishou', type: 4, label: '快手', accountLabel: '快手' },
-  { key: 'weibo', type: 5, label: '微博', accountLabel: '微博' },
-  { key: 'baijiahao', type: 6, label: '百家号', accountLabel: '百家号' }
-]
+const platformCatalog = ref([])
+const platforms = computed(() => platformCatalog.value.map(item => ({
+  key: item.slug,
+  type: item.type,
+  label: item.name,
+  accountLabel: item.name,
+  supportsTimer: item.supportsTimer,
+  titleMaxLength: item.titleMaxLength,
+  descMaxLength: item.descMaxLength,
+  tagsMax: item.tagsMax
+})))
 
 const fileInput = ref(null)
 const materials = ref([])
 const selectedMaterials = ref([])
 const selectedAccountIds = ref([])
 const activePlatform = ref('')
-const toggleAdvanced = ref(false)
 const loading = ref(false)
 const saving = ref(false)
 const submitting = ref(false)
@@ -238,19 +259,37 @@ const draft = reactive({
 
 const reviewWillBeRequired = computed(() => Boolean(draft.reviewRequired))
 
-const accountGroups = computed(() => platforms.map(platform => ({
+const accountGroups = computed(() => platforms.value.map(platform => ({
   ...platform,
-  accounts: accountStore.accounts.filter(account => account.platform === platform.accountLabel)
+  accounts: accountStore.accounts.filter(account => platformOwnsAccount(platform, account))
 })).filter(group => group.accounts.length))
 
 const selectedAccounts = computed(() => accountStore.accounts.filter(account => selectedAccountIds.value.includes(account.id)))
-const selectedPlatforms = computed(() => {
-  const labels = new Set(selectedAccounts.value.map(account => account.platform))
-  return platforms.filter(platform => labels.has(platform.accountLabel))
-})
-const activePlatformLabel = computed(() => platforms.find(item => item.key === activePlatform.value)?.label || '平台')
-const previewAccounts = computed(() => selectedAccounts.value.filter(account => account.platform === activePlatformLabel.value))
+const selectedPlatforms = computed(() => platforms.value.filter(platform =>
+  selectedAccounts.value.some(account => platformOwnsAccount(platform, account))
+))
+const advancedOpen = ref(false)
+const activePlatformMeta = computed(() =>
+  platforms.value.find(item => item.key === activePlatform.value) || null
+)
+const activePlatformLabel = computed(() => activePlatformMeta.value?.label || '平台')
+const previewAccounts = computed(() => selectedAccounts.value.filter(account =>
+  activePlatformMeta.value && platformOwnsAccount(activePlatformMeta.value, account)
+))
 const previewAuthor = computed(() => String(previewAccounts.value[0]?.name || '云').slice(0, 1))
+const mainTitleLimit = computed(() => selectedPlatforms.value.length
+  ? Math.min(...selectedPlatforms.value.map(item => item.titleMaxLength))
+  : 120)
+const mainBodyLimit = computed(() => selectedPlatforms.value.length
+  ? Math.min(...selectedPlatforms.value.map(item => item.descMaxLength))
+  : 4000)
+const canScheduleAny = computed(() => selectedPlatforms.value.some(item => item.supportsTimer))
+const hasNonSchedulingPlatform = computed(() => selectedPlatforms.value.some(item => !item.supportsTimer))
+
+function platformOwnsAccount(platform, account) {
+  return Number(account.type) === Number(platform.type)
+    || account.platform === platform.accountLabel
+}
 
 function tagsFromText(value) {
   return String(value || '').split(/[,，\s]+/).map(item => item.trim().replace(/^#/, '')).filter(Boolean)
@@ -290,6 +329,36 @@ function ensureActivePlatform() {
   if (!selectedPlatforms.value.some(item => item.key === activePlatform.value)) {
     activePlatform.value = selectedPlatforms.value[0]?.key || ''
   }
+  applyPlatformConstraints()
+}
+
+function toggleAdvancedPanel() {
+  advancedOpen.value = !advancedOpen.value
+}
+
+function titleLimitFor(key) {
+  return platforms.value.find(item => item.key === key)?.titleMaxLength || 30
+}
+
+function bodyLimitFor(key) {
+  return platforms.value.find(item => item.key === key)?.descMaxLength || 1000
+}
+
+function tagsLimitFor(key) {
+  return platforms.value.find(item => item.key === key)?.tagsMax || 8
+}
+
+function platformAllowsTimer(key) {
+  return Boolean(platforms.value.find(item => item.key === key)?.supportsTimer)
+}
+
+function applyPlatformConstraints() {
+  draft.title = String(draft.title || '').slice(0, mainTitleLimit.value)
+  draft.body = String(draft.body || '').slice(0, mainBodyLimit.value)
+  if (!canScheduleAny.value) {
+    draft.scheduleEnabled = false
+    draft.scheduledAt = ''
+  }
 }
 
 function ensureOverride(key) {
@@ -312,11 +381,21 @@ function toggleOverride(key, enabled) {
 async function load() {
   loading.value = true
   try {
-    await Promise.allSettled([accountStore.loadAccounts(true), loadMaterials()])
+    await Promise.allSettled([
+      accountStore.loadAccounts(true),
+      loadMaterials(),
+      loadPlatforms()
+    ])
     if (contentId.value) await loadPost(contentId.value)
+    else ensureActivePlatform()
   } finally {
     loading.value = false
   }
+}
+
+async function loadPlatforms() {
+  const response = await publishApi.getPlatforms()
+  platformCatalog.value = normalizePlatformCatalog(response.data?.items)
 }
 
 async function loadMaterials() {
@@ -334,10 +413,10 @@ async function loadPost(id) {
   const variantList = post.variants || []
   if (variantList.length) {
     draft.tagsText = (variantList[0].tags || []).join('，')
-    activePlatform.value = variantList[0].platform || ''
+    activePlatform.value = resolvePlatformKey(platforms.value, variantList[0].platform)
   }
   for (const variant of variantList) {
-    const key = String(variant.platform || '')
+    const key = resolvePlatformKey(platforms.value, variant.platform)
     if (variant.title !== post.title || variant.body !== post.body || variant.scheduled_at) {
       ensureOverride(key)
       overrides[key].title = variant.title || post.title || ''
@@ -380,7 +459,7 @@ function removeFile(file) {
 }
 
 function platformKey(label) {
-  return platforms.find(item => item.accountLabel === label)?.key || String(label || '').toLowerCase()
+  return resolvePlatformKey(platforms.value, label)
 }
 
 function buildVariantPayload() {
@@ -391,7 +470,9 @@ function buildVariantPayload() {
       title: override?.title || draft.title,
       body: override?.body || draft.body,
       tags: tagsFromText(override?.tagsText ?? draft.tagsText),
-      scheduledAt: override?.scheduledAt || (draft.scheduleEnabled ? draft.scheduledAt : '')
+      scheduledAt: platform.supportsTimer
+        ? (override?.scheduledAt || (draft.scheduleEnabled ? draft.scheduledAt : ''))
+        : ''
     }
   }
   return result
@@ -402,6 +483,20 @@ function validate(forSubmit = false) {
   if (forSubmit && !draft.files.length) return '请选择素材'
   if (forSubmit && !selectedAccounts.value.length) return '请选择发布账号'
   if (forSubmit && draft.scheduleEnabled && !draft.scheduledAt) return '请选择发布时间'
+  for (const platform of selectedPlatforms.value) {
+    const title = overrides[platform.key]?.title || draft.title
+    const body = overrides[platform.key]?.body || draft.body
+    const tagText = overrides[platform.key]?.tagsText ?? draft.tagsText
+    if (String(title).length > platform.titleMaxLength) {
+      return `${platform.label}标题不能超过 ${platform.titleMaxLength} 字`
+    }
+    if (String(body).length > platform.descMaxLength) {
+      return `${platform.label}正文不能超过 ${platform.descMaxLength} 字`
+    }
+    if (tagsFromText(tagText).length > platform.tagsMax) {
+      return `${platform.label}最多添加 ${platform.tagsMax} 个话题`
+    }
+  }
   return ''
 }
 
@@ -444,13 +539,13 @@ async function submit() {
     const accounts = {}
     for (const platform of selectedPlatforms.value) {
       accounts[platform.key] = selectedAccounts.value
-        .filter(account => account.platform === platform.accountLabel)
+        .filter(account => platformOwnsAccount(platform, account))
         .map(account => account.filePath)
     }
     const response = await opsApi.postSubmit(contentId.value, {
       accounts,
       variants,
-      scheduledAt: draft.scheduleEnabled ? draft.scheduledAt : ''
+      scheduledAt: ''
     })
     const count = response.data?.jobs?.length || 0
     const requiresReview = Boolean(response.data?.reviewRequired)

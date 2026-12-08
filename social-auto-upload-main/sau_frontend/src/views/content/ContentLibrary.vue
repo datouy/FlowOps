@@ -14,7 +14,7 @@
         >{{ item.label }}</button>
       </div>
       <el-select v-model="platform" clearable placeholder="全部平台" @change="applyFilters">
-        <el-option v-for="(label, key) in platformNames" v-show="key !== 'tencent'" :key="key" :label="label" :value="key" />
+        <el-option v-for="item in platformCatalog" :key="item.slug" :label="item.name" :value="item.slug" />
       </el-select>
       <el-button type="primary" @click="applyFilters">组合查询</el-button>
     </div>
@@ -87,7 +87,7 @@
         <div v-if="batchAction !== 'reschedule'" class="form-grid">
           <el-form-item label="目标平台">
             <el-checkbox-group v-model="schedulePlatforms">
-              <el-checkbox v-for="(label, key) in platformNames" v-show="key !== 'tencent'" :key="key" :value="key">{{ label }}</el-checkbox>
+              <el-checkbox v-for="item in platformCatalog" :key="item.slug" :value="item.slug">{{ item.name }}</el-checkbox>
             </el-checkbox-group>
           </el-form-item>
           <el-form-item label="同一平台内的发布间隔">
@@ -99,7 +99,7 @@
           <el-date-picker v-model="scheduledAt" type="datetime" value-format="YYYY-MM-DD HH:mm:ss" placeholder="选择日期时间" />
         </el-form-item>
         <template v-if="batchAction !== 'reschedule'">
-          <el-form-item v-for="platformKey in schedulePlatforms" :key="platformKey" :label="`${platformNames[platformKey]}发布账号`">
+          <el-form-item v-for="platformKey in schedulePlatforms" :key="platformKey" :label="`${platformLabel(platformKey)}发布账号`">
             <el-select v-model="accountMap[platformKey]" multiple filterable collapse-tags placeholder="选择账号">
               <el-option v-for="account in accountsFor(platformKey)" :key="account.id" :label="account.name" :value="account.name" />
             </el-select>
@@ -127,8 +127,10 @@ import { useRouter } from 'vue-router'
 import { ArrowRight, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { opsApi } from '@/api/ops'
+import { publishApi } from '@/api/publish'
 import { useUserStore } from '@/stores/user'
 import { useAccountStore } from '@/stores/account'
+import { findPlatform, normalizePlatformCatalog, resolvePlatformKey } from '@/utils/platformCatalog'
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -142,6 +144,7 @@ const platform = ref('')
 const total = ref(0)
 const selectedIds = ref([])
 const pagination = reactive({ page: 1, page_size: 20 })
+const platformCatalog = ref([])
 const filters = [
   { value: 'all', label: '全部' },
   { value: 'draft', label: '草稿' },
@@ -150,15 +153,6 @@ const filters = [
   { value: 'published', label: '已发布' },
   { value: 'attention', label: '异常' },
 ]
-const platformNames = {
-  douyin: '抖音',
-  xiaohongshu: '小红书',
-  channels: '视频号',
-  tencent: '视频号',
-  kuaishou: '快手',
-  weibo: '微博',
-  baijiahao: '百家号',
-}
 const batchDialog = ref(false)
 const batchAction = ref('schedule')
 const scheduledAt = ref('')
@@ -176,7 +170,7 @@ const batchTitle = computed(() => ({
 })[batchAction.value] || '批量操作')
 
 function platformLabel(key) {
-  return platformNames[String(key || '').toLowerCase()] || key || '平台'
+  return findPlatform(platformCatalog.value, key)?.name || key || '平台'
 }
 
 function statusLabel(value) {
@@ -256,11 +250,19 @@ async function load() {
   }
 }
 
+async function loadPlatforms() {
+  const response = await publishApi.getPlatforms()
+  platformCatalog.value = normalizePlatformCatalog(response.data?.items)
+}
+
 function openSchedule(action) {
   batchAction.value = action
   batchDialog.value = true
   const variantPlatforms = new Set()
-  selectedPosts.value.forEach(post => (post.variants || []).forEach(variant => variantPlatforms.add(String(variant.platform).toLowerCase())))
+  selectedPosts.value.forEach(post => (post.variants || []).forEach(variant => {
+    const key = resolvePlatformKey(platformCatalog.value, variant.platform)
+    if (key) variantPlatforms.add(key)
+  }))
   schedulePlatforms.value = action === 'reschedule' ? [] : [...variantPlatforms]
   const next = new Date(Date.now() + 30 * 60 * 1000)
   scheduledAt.value = formatDateTime(next)
@@ -272,8 +274,11 @@ function openSchedule(action) {
 const selectedPosts = computed(() => posts.value.filter(post => selectedIds.value.includes(post.id)))
 
 function accountsFor(platformKey) {
-  const label = platformNames[platformKey] || platformKey
-  return accountStore.accounts.filter(account => account.platform === label && account.status === '正常')
+  const platform = findPlatform(platformCatalog.value, platformKey)
+  return accountStore.accounts.filter(account =>
+    account.status === '正常'
+    && (Number(account.type) === Number(platform?.key) || account.platform === platform?.name)
+  )
 }
 
 async function submitBatch() {
@@ -294,7 +299,7 @@ async function submitBatch() {
     }
     const missing = schedulePlatforms.value.find(key => !(accountMap[key] || []).length)
     if (missing) {
-      ElMessage.warning(`请选择${platformNames[missing] || missing}发布账号`)
+      ElMessage.warning(`请选择${platformLabel(missing)}发布账号`)
       return
     }
     payload.platforms = schedulePlatforms.value
@@ -347,7 +352,10 @@ function formatDateTime(date) {
 }
 
 onMounted(async () => {
-  await accountStore.loadAccounts()
+  await Promise.allSettled([
+    accountStore.loadAccounts(),
+    loadPlatforms(),
+  ])
   await load()
 })
 </script>

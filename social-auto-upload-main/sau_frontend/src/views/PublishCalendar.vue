@@ -90,6 +90,7 @@ const selectedIds = ref([])
 const batchMoveVisible = ref(false)
 const batchMoveAt = ref('')
 const batchMoving = ref(false)
+let suggestionErrorShown = false
 
 const platformNames = {1:'小红书',2:'视频号',3:'抖音',4:'快手',5:'微博',6:'百家号',7:'虎扑',8:'YouTube',9:'TikTok',10:'支付宝生活号'}
 const platformTags = {1:'info',2:'warning',3:'danger',4:'success',5:'danger',6:'primary',7:'warning',8:'danger',9:'info',10:'success'}
@@ -146,10 +147,26 @@ const byDate = computed(() => {
 async function loadAll() {
   loading.value = true
   try {
-    const [r, s] = await Promise.all([opsApi.scheduleWeek(), opsApi.scheduleSuggest()])
-    scheduledItems.value = r.data
-    suggest.value = s.data
-  } catch(e) { console.error(e) }
+    const [weekResult, suggestionResult] = await Promise.allSettled([
+      opsApi.scheduleWeek(),
+      opsApi.scheduleSuggest()
+    ])
+    if (weekResult.status === 'fulfilled') {
+      scheduledItems.value = weekResult.value.data
+    } else {
+      console.error(weekResult.reason)
+    }
+    if (suggestionResult.status === 'fulfilled') {
+      suggest.value = suggestionResult.value.data
+      suggestionErrorShown = false
+    } else {
+      console.warn(suggestionResult.reason)
+      if (!suggestionErrorShown) {
+        suggestionErrorShown = true
+        ElMessage.warning('排期建议暂时不可用，周排期仍可正常查看和调整')
+      }
+    }
+  }
   finally { loading.value = false }
 }
 

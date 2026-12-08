@@ -9,6 +9,8 @@ from flask import jsonify, request
 
 import access_scope
 import runtime_config
+from account_store import PLATFORMS
+from myUtils.platform_registry import supports_timer
 
 
 def _ensure_post_schema(conn) -> None:
@@ -74,15 +76,40 @@ def _infer_content_type(files: list) -> str:
 
 
 PLATFORM_KEY_BY_TYPE = {
-    1: "xiaohongshu",
-    2: "channels",
-    3: "douyin",
-    4: "kuaishou",
-    5: "weibo",
-    6: "baijiahao",
+    int(platform_type): str(meta["key"])
+    for platform_type, meta in PLATFORMS.items()
 }
 PLATFORM_TYPE_BY_KEY = {value: key for key, value in PLATFORM_KEY_BY_TYPE.items()}
-PLATFORM_TYPE_BY_KEY.update({"tencent": 2})
+PLATFORM_KEY_ALIASES = {"channels": "tencent"}
+PLATFORM_TYPE_BY_KEY.update({
+    alias: PLATFORM_TYPE_BY_KEY[target]
+    for alias, target in PLATFORM_KEY_ALIASES.items()
+})
+
+
+def normalize_platform_key(value) -> str:
+    """Canonicalize historical/UI aliases before they reach content jobs."""
+    key = str(value or "").strip().lower()
+    return PLATFORM_KEY_ALIASES.get(key, key)
+
+
+def platform_type_for_key(value) -> int:
+    """Resolve a registered platform key without silently falling back."""
+    key = normalize_platform_key(value)
+    try:
+        return PLATFORM_TYPE_BY_KEY[key]
+    except KeyError as exc:
+        raise ValueError(f"未知平台：{key or '(空)'}") from exc
+
+
+def _scheduled_at_for_platform(
+    platform_type: int,
+    override: dict,
+    global_scheduled_at: str,
+) -> str:
+    """Resolve a timer value and enforce the platform capability at the API boundary."""
+    scheduled_at = str(override.get("scheduledAt") or global_scheduled_at or "").strip()
+    return scheduled_at if supports_timer(platform_type) else ""
 
 
 def _json_value(value, fallback):
@@ -450,6 +477,7 @@ def register(app):
             ).fetchall()]
         content["files"] = _json_value(content.get("files"), [])
         for variant in variants:
+            variant["platform"] = normalize_platform_key(variant.get("platform"))
             variant["tags"] = _normalize_tags(_json_value(variant.get("tags"), []))
         with publish_jobs.get_conn() as c:
             _ensure_jobs_content_link(c)
@@ -482,13 +510,14 @@ def register(app):
         for platform, value in (variants or {}).items():
             if not isinstance(value, dict) or not platform:
                 continue
+            platform = normalize_platform_key(platform)
             conn.execute("""INSERT INTO content_variants
                 (content_id, platform, title, body, tags, status, scheduled_at, updated_at)
                 VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
                 ON CONFLICT(content_id, platform) DO UPDATE SET
                 title=excluded.title, body=excluded.body, tags=excluded.tags,
                 scheduled_at=excluded.scheduled_at, updated_at=CURRENT_TIMESTAMP""",
-                (cid, str(platform), str(value.get("title") or ""),
+                (cid, platform, str(value.get("title") or ""),
                  str(value.get("body") or ""),
                  json.dumps(_normalize_tags(value.get("tags")), ensure_ascii=False),
                  str(value.get("status") or "draft"),
@@ -514,7 +543,7 @@ def register(app):
                 page_size = limit
             keyword = str(request.args.get("q") or "").strip()
             status_filter = str(request.args.get("status") or "all").strip()
-            platform_filter = str(request.args.get("platform") or "").strip().lower()
+            platform_filter = normalize_platform_key(request.args.get("platform"))
             with connect(db, timeout=15) as c:
                 _ensure_post_schema(c)
                 sql = "SELECT DISTINCT c.id FROM contents c"
@@ -527,8 +556,12 @@ def register(app):
                     sql += " AND (c.title LIKE ? OR c.body LIKE ? OR EXISTS (SELECT 1 FROM content_variants sv WHERE sv.content_id=c.id AND (sv.title LIKE ? OR sv.body LIKE ?)))"
                     args.extend([like, like, like, like])
                 if platform_filter:
-                    sql += " AND LOWER(v.platform)=?"
-                    args.append(platform_filter)
+                    platform_candidates = [platform_filter] + [
+                        alias for alias, target in PLATFORM_KEY_ALIASES.items()
+                        if target == platform_filter
+                    ]
+                    sql += " AND LOWER(v.platform) IN (" + ",".join("?" * len(platform_candidates)) + ")"
+                    args.extend(platform_candidates)
                 sql += " ORDER BY COALESCE(c.updated_at, c.created_at) DESC, c.id DESC"
                 ids = [int(row[0]) for row in c.execute(sql, args).fetchall()]
             items = [item for item in (_post_payload(cid) for cid in ids) if item]
@@ -662,10 +695,15 @@ def register(app):
         account_map = payload.get("accounts") or {}
         if not isinstance(account_map, dict):
             account_map = {}
+        account_map = {
+            normalize_platform_key(key): value for key, value in account_map.items()
+        }
         target_platforms = payload.get("platforms") or []
         if isinstance(target_platforms, str):
             target_platforms = [target_platforms]
-        target_platforms = [str(item).strip().lower() for item in target_platforms if str(item).strip()]
+        target_platforms = [
+            normalize_platform_key(item) for item in target_platforms if str(item).strip()
+        ]
         scheduled_at = str(payload.get("scheduledAt") or "").strip()
         overrides = payload.get("variants") or {}
         if not isinstance(overrides, dict):
@@ -677,7 +715,7 @@ def register(app):
                 raise ValueError(f"内容 #{cid} 不存在")
             content = dict(content_row)
             existing_platforms = {
-                str(row[0]).lower() for row in c.execute(
+                normalize_platform_key(row[0]) for row in c.execute(
                     "SELECT platform FROM content_variants WHERE content_id=?", (cid,)
                 ).fetchall()
             }
@@ -705,7 +743,11 @@ def register(app):
         review_required = _effective_review_required(
             content.get("review_required", 1)
         )
-        selected = [v for v in variants if not target_platforms or str(v.get("platform")).lower() in target_platforms]
+        selected = [
+            v for v in variants
+            if not target_platforms
+            or normalize_platform_key(v.get("platform")) in target_platforms
+        ]
         if not selected:
             raise ValueError("所选平台没有内容版本")
         for variant in selected:
@@ -720,7 +762,7 @@ def register(app):
         jobs = []
         for variant in selected:
             plat = str(variant.get("platform") or "").lower()
-            ptype = PLATFORM_TYPE_BY_KEY.get(plat, 3)
+            ptype = platform_type_for_key(plat)
             override = overrides.get(plat) if isinstance(overrides, dict) else {}
             override = override if isinstance(override, dict) else {}
             raw_tags = override.get("tags", variant.get("tags") or [])
@@ -884,7 +926,7 @@ def register(app):
                     (cid,)).fetchall()]
             return jsonify({"code": 200, "msg": None, "data": rows}), 200
         payload = request.get_json(silent=True) or {}
-        platform = str(payload.get("platform") or "").strip()
+        platform = normalize_platform_key(payload.get("platform"))
         if not platform:
             return jsonify({"code": 400, "msg": "缺少 platform", "data": None}), 400
         tags = payload.get("tags") or []
@@ -922,7 +964,14 @@ def register(app):
         account_map = payload.get("accounts") or {}
         if not isinstance(account_map, dict):
             account_map = {}
+        account_map = {
+            normalize_platform_key(key): value for key, value in account_map.items()
+        }
         override_map = payload.get("variants") or payload.get("overrides") or {}
+        if isinstance(override_map, dict):
+            override_map = {
+                normalize_platform_key(key): value for key, value in override_map.items()
+            }
         global_scheduled_at = str(payload.get("scheduledAt") or "").strip()
         with connect(db, timeout=15) as c:
             _ensure_post_schema(c)
@@ -942,11 +991,16 @@ def register(app):
         review_required = _effective_review_required(
             content["review_required"] if "review_required" in content.keys() else 1
         )
+        prepared_variants = []
+        try:
+            for variant in variants:
+                plat = normalize_platform_key(variant.get("platform"))
+                prepared_variants.append((variant, plat, platform_type_for_key(plat)))
+        except ValueError as exc:
+            return jsonify({"code": 400, "msg": str(exc), "data": None}), 400
         # Validate every target before creating any job. A later scope failure
         # must not leave half of a multi-platform submission queued.
-        for variant in variants:
-            plat = str(variant.get("platform") or "")
-            ptype = PLATFORM_TYPE_BY_KEY.get(plat.lower(), int(payload.get("type") or 3))
+        for variant, plat, ptype in prepared_variants:
             accounts = account_map.get(plat) or account_map.get(str(ptype)) or []
             if not accounts:
                 continue
@@ -961,9 +1015,7 @@ def register(app):
         files = _json_value(dict(content).get("files"), [])
         content_type = _infer_content_type(files)
         job_ids = []
-        for v in variants:
-            plat = str(v.get("platform") or "")
-            ptype = PLATFORM_TYPE_BY_KEY.get(plat.lower(), int(payload.get("type") or 3))
+        for v, plat, ptype in prepared_variants:
             accounts = account_map.get(plat) or account_map.get(str(ptype)) or []
             if not accounts:
                 continue
@@ -975,7 +1027,7 @@ def register(app):
                 tags = _normalize_tags(override.get("tags"))
             variant_title = str(override.get("title") or v.get("title") or dict(content).get("title") or "")
             variant_body = str(override.get("body") or v.get("body") or "")
-            scheduled_at = str(override.get("scheduledAt") or global_scheduled_at or "").strip()
+            scheduled_at = _scheduled_at_for_platform(ptype, override, global_scheduled_at)
             extra = {
                 "desc": variant_body,
                 "contentType": content_type,
@@ -1000,7 +1052,7 @@ def register(app):
                     (variant_title, variant_body,
                      json.dumps(tags, ensure_ascii=False),
                      "pending_review" if review_required else ("scheduled" if scheduled_at else "pending"),
-                     scheduled_at, cid, plat),
+                     scheduled_at, cid, v.get("platform")),
                 )
             job_ids.append({"platform": plat, "jobId": jid})
         with connect(db, timeout=15) as c:
@@ -1364,6 +1416,11 @@ def register(app):
     @app.route('/api/v2/webhooks/subscribe', methods=['POST'])
     def webhooks_subscribe():
         import event_bus
+        denied = access_scope.require_permission(
+            runtime_config.PERM_TEAM, "当前身份没有团队集成管理权限",
+        )
+        if denied is not None:
+            return denied
         payload = request.get_json(silent=True) or {}
         event = str(payload.get("event") or "").strip()
         url = str(payload.get("url") or "").strip()
@@ -1375,12 +1432,52 @@ def register(app):
             return jsonify({"code": 400, "msg": str(exc), "data": None}), 400
         return jsonify({"code": 200, "msg": None, "data": {"ok": True}}), 200
 
+    @app.route('/api/v2/webhooks', methods=['GET'])
+    def webhooks_list():
+        import event_bus
+        denied = access_scope.require_permission(
+            runtime_config.PERM_TEAM, "当前身份没有团队集成管理权限",
+        )
+        if denied is not None:
+            return denied
+        return jsonify({
+            "code": 200,
+            "msg": None,
+            "data": {
+                "subscriptions": event_bus.list_subscriptions(),
+                "outbox": event_bus.outbox_stats(),
+            },
+        }), 200
+
+    @app.route('/api/v2/webhooks/unsubscribe', methods=['POST'])
+    def webhooks_unsubscribe():
+        import event_bus
+        denied = access_scope.require_permission(
+            runtime_config.PERM_TEAM, "当前身份没有团队集成管理权限",
+        )
+        if denied is not None:
+            return denied
+        payload = request.get_json(silent=True) or {}
+        event = str(payload.get("event") or "").strip()
+        url = str(payload.get("url") or "").strip()
+        if not event or not url:
+            return jsonify({"code": 400, "msg": "缺少 event/url", "data": None}), 400
+        removed = event_bus.unsubscribe(event, url)
+        return jsonify({"code": 200, "msg": None, "data": {"removed": removed}}), 200
+
     @app.route('/api/v2/webhooks/emit', methods=['POST'])
     def webhooks_emit():
         import event_bus
+        denied = access_scope.require_permission(
+            runtime_config.PERM_TEAM, "当前身份没有团队集成管理权限",
+        )
+        if denied is not None:
+            return denied
         payload = request.get_json(silent=True) or {}
         event = str(payload.get("event") or "").strip()
         if not event:
             return jsonify({"code": 400, "msg": "缺少 event", "data": None}), 400
         return jsonify({"code": 200, "msg": None,
-                        "data": event_bus.emit(event, payload.get("data") or {})}), 200
+                        "data": event_bus.emit(
+                            event, payload.get("data") or {}, flush=True,
+                        )}), 200

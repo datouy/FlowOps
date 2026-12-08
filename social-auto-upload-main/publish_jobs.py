@@ -850,7 +850,7 @@ def _expand_publish_items(job) -> None:
     visibility = 'draft' if extra.get('isDraft') else 'public'
     content_type = str(extra.get('contentType') or 'video') if extra.get('contentType') in ('image-text', 'article') else 'video'
     rows = []
-    # 长文没有素材文件：用占位 file='article' 给每个账号展开一个子任务。
+    # 兼容历史 article 任务：新 API 已拒绝长文，旧任务仍需能展开并明确失败。
     item_files = [str(files[0])] if image_text and files else (files or (['article'] if image_text else []))
     with get_conn() as c:
         schedule_rows = c.execute(
@@ -3056,7 +3056,7 @@ def _ensure_thumbnail(file_list, extra):
             return str(p)
     if not file_list:
         return ''
-    # 长文占位 file='article' 不是真实素材：直接返回空，不触发 cv2 读文件。
+    # 历史 article 占位不是真实素材：直接返回空，不触发 cv2 读文件。
     first = str(file_list[0] or '').strip()
     if not first or first == 'article':
         return ''
