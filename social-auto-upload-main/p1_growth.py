@@ -5,7 +5,7 @@ action recommendations. All four only add the tables/columns they need.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from flask import Blueprint, jsonify, request

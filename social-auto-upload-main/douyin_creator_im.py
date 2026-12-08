@@ -30,12 +30,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import time
 from datetime import datetime
 from typing import Any
 
 import requests
-from loguru import logger
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization

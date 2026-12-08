@@ -11,14 +11,12 @@ from __future__ import annotations
 
 import hashlib
 import time
-from pathlib import Path
 
 from loguru import logger
 
 import douyin_im_api as api
 
 from douyin_im_direct import (
-    DirectSendUnavailable,
     _env_for,
     _fetch_bundle,
     _read_cookies,

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -424,7 +423,6 @@ def sync_work_items() -> int:
     """Materialize current actionable state into the shared work queue."""
     ensure_schema()
     now = datetime.now()
-    today_end = now.strftime("%Y-%m-%d") + " 23:59:59"
     seen: dict[str, set[str]] = {key: set() for key in (
         "lead_followup", "comment", "message", "publish", "review", "account",
     )}

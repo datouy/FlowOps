@@ -844,17 +844,6 @@ const publishCheckTagType = (row) => ({
   probe_failed: 'info'
 }[row?.publishCheck?.outcome] || 'info')
 
-const needsPublishProbe = (row) => {
-  const check = row?.publishCheck || {}
-  if (!check.outcome) return true
-  if (['ineligible', 'login_required', 'unknown', 'network', 'risk', 'probe_failed'].includes(check.outcome)) {
-    return true
-  }
-  // 超过 24 小时的结论不再算"新鲜"，权限可能已经变了
-  const at = Date.parse(String(check.checkedAt || '').replace(/-/g, '/'))
-  return Number.isFinite(at) ? (Date.now() - at > 24 * 3600 * 1000) : false
-}
-
 const publishCheckTooltip = (row) => {
   const check = row?.publishCheck || {}
   if (!check.outcome) {

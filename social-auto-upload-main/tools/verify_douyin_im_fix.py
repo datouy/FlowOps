@@ -22,7 +22,7 @@ try:
 except Exception:
     pass
 
-import douyin_im_api as api
+import douyin_im_api as api  # noqa: E402 - project root must be importable first
 
 CHAT_URL = "https://creator.douyin.com/creator-micro/data/following/chat"
 CAPTURE = Path(__file__).resolve().parent / "out" / "douyin_im_capture-latest.json"
