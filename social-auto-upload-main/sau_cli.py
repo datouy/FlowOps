@@ -4,6 +4,7 @@ import conf_bootstrap  # noqa: F401 - 首次运行自动从 conf.example.py 生�
 
 import argparse
 import asyncio
+import hashlib
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -267,9 +268,85 @@ def resolve_runtime_home() -> Path:
 
 
 def resolve_account_file(platform: str, account_name: str) -> Path:
-    account_file = resolve_runtime_home() / "cookies" / f"{platform}_{account_name}.json"
+    """Resolve one credential for both CLI and the web account registry.
+
+    Existing web accounts win by numeric id or display name.  New CLI accounts
+    use a stable credential name under ``cookiesFile`` and are registered after
+    login.  Legacy ``cookies/<platform>_<name>.json`` files remain readable so
+    existing installations do not need to log in again.
+    """
+    from account_store import get_store, platform_type_of
+
+    home = resolve_runtime_home()
+    platform_type = platform_type_of(platform)
+    if platform_type is not None:
+        store = get_store(home)
+        rows = store.list(platform_type)
+        exact_name = next(
+            (row for row in rows if str(row.get("name") or "") == str(account_name)),
+            None,
+        )
+        by_id = None
+        if str(account_name).isdigit():
+            by_id = next(
+                (row for row in rows if int(row.get("id") or 0) == int(account_name)),
+                None,
+            )
+        match = exact_name or by_id
+        cookie_name = str(((match or {}).get("cookie") or {}).get("name") or "")
+        if match and cookie_name:
+            return store.cookies_dir / cookie_name
+
+    legacy = home / "cookies" / f"{platform}_{account_name}.json"
+    if legacy.exists() or platform_type is None:
+        account_file = legacy
+    else:
+        digest = hashlib.sha256(
+            f"{platform_type}:{str(account_name).strip()}".encode("utf-8")
+        ).hexdigest()[:32]
+        account_file = home / "cookiesFile" / f"{digest}.json"
     account_file.parent.mkdir(exist_ok=True)
     return account_file
+
+
+def _credential_exists(account_file: str | Path) -> bool:
+    from utils.credential_crypto import credential_exists
+
+    return credential_exists(account_file)
+
+
+def _register_cli_login(platform: str, account_name: str, result: dict) -> dict:
+    """Add a successful CLI login to the same registry used by the web app."""
+    if not result.get("success"):
+        return result
+    from account_store import file_identity, get_store, platform_type_of
+
+    platform_type = platform_type_of(platform)
+    if platform_type is None:
+        return result
+    account_file = Path(str(result.get("account_file") or resolve_account_file(platform, account_name)))
+    store = get_store(resolve_runtime_home())
+    try:
+        account_file.resolve().relative_to(store.cookies_dir.resolve())
+    except (OSError, ValueError):
+        return result
+    if not _credential_exists(account_file):
+        return result
+    identity, identity_source = file_identity(account_file, platform_type)
+    existing = next(
+        (row for row in store.list(platform_type) if str(row.get("name") or "") == str(account_name)),
+        None,
+    )
+    saved = store.upsert(
+        platform_type,
+        cookie_name=account_file.name,
+        name=str(account_name),
+        account_id=int((existing or {}).get("id") or 0) or None,
+        identity=identity,
+        identity_source=identity_source,
+    )
+    result["accountId"] = int(saved.get("id") or 0)
+    return result
 
 
 def parse_tags(raw_tags: str | None) -> list[str]:
@@ -296,36 +373,39 @@ def parse_schedule(raw_schedule: str | None) -> datetime | int:
 
 async def login_douyin_account(account_name: str, headless: bool = True) -> dict:
     account_file = resolve_account_file("douyin", account_name)
-    return await douyin_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    result = await douyin_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    return _register_cli_login("douyin", account_name, result)
 
 
 async def check_douyin_account(account_name: str) -> bool:
     account_file = resolve_account_file("douyin", account_name)
-    if not account_file.exists():
+    if not _credential_exists(account_file):
         return False
     return await douyin_cookie_auth(str(account_file))
 
 
 async def login_kuaishou_account(account_name: str, headless: bool = True) -> dict:
     account_file = resolve_account_file("kuaishou", account_name)
-    return await ks_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    result = await ks_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    return _register_cli_login("kuaishou", account_name, result)
 
 
 async def check_kuaishou_account(account_name: str) -> bool:
     account_file = resolve_account_file("kuaishou", account_name)
-    if not account_file.exists():
+    if not _credential_exists(account_file):
         return False
     return await kuaishou_cookie_auth(str(account_file))
 
 
 async def login_xiaohongshu_account(account_name: str, headless: bool = True) -> dict:
     account_file = resolve_account_file("xiaohongshu", account_name)
-    return await xiaohongshu_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    result = await xiaohongshu_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    return _register_cli_login("xiaohongshu", account_name, result)
 
 
 async def check_xiaohongshu_account(account_name: str) -> bool:
     account_file = resolve_account_file("xiaohongshu", account_name)
-    if not account_file.exists():
+    if not _credential_exists(account_file):
         return False
     return await xiaohongshu_cookie_auth(str(account_file))
 
@@ -362,24 +442,26 @@ async def check_bilibili_account(account_name: str) -> bool:
 
 async def login_tencent_account(account_name: str, headless: bool = True) -> dict:
     account_file = resolve_account_file("tencent", account_name)
-    return await tencent_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    result = await tencent_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    return _register_cli_login("tencent", account_name, result)
 
 
 async def check_tencent_account(account_name: str) -> bool:
     account_file = resolve_account_file("tencent", account_name)
-    if not account_file.exists():
+    if not _credential_exists(account_file):
         return False
     return await tencent_cookie_auth(str(account_file))
 
 
 async def login_youtube_account(account_name: str, headless: bool = False) -> dict:
     account_file = resolve_account_file("youtube", account_name)
-    return await youtube_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    result = await youtube_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    return _register_cli_login("youtube", account_name, result)
 
 
 async def check_youtube_account(account_name: str) -> bool:
     account_file = resolve_account_file("youtube", account_name)
-    if not account_file.exists():
+    if not _credential_exists(account_file):
         return False
     return await youtube_cookie_auth(str(account_file))
 
@@ -630,12 +712,13 @@ async def upload_tencent_video(request: TencentVideoUploadRequest) -> Path:
 
 async def login_baijiahao_account(account_name: str, headless: bool = True, qrcode_callback=None) -> dict:
     account_file = resolve_account_file("baijiahao", account_name)
-    return await baijiahao_setup(str(account_file), handle=True, return_detail=True, headless=headless, qrcode_callback=qrcode_callback)
+    result = await baijiahao_setup(str(account_file), handle=True, return_detail=True, headless=headless, qrcode_callback=qrcode_callback)
+    return _register_cli_login("baijiahao", account_name, result)
 
 
 async def check_baijiahao_account(account_name: str) -> bool:
     account_file = resolve_account_file("baijiahao", account_name)
-    if not account_file.exists():
+    if not _credential_exists(account_file):
         return False
     return await baijiahao_cookie_auth(str(account_file))
 
@@ -665,12 +748,13 @@ async def upload_baijiahao_video(request: BaijiahaoVideoUploadRequest) -> Path:
 
 async def login_alipay_account(account_name: str, headless: bool = True, qrcode_callback=None) -> dict:
     account_file = resolve_account_file("alipay", account_name)
-    return await alipay_setup(str(account_file), handle=True, return_detail=True, headless=headless, qrcode_callback=qrcode_callback)
+    result = await alipay_setup(str(account_file), handle=True, return_detail=True, headless=headless, qrcode_callback=qrcode_callback)
+    return _register_cli_login("alipay", account_name, result)
 
 
 async def check_alipay_account(account_name: str) -> bool:
     account_file = resolve_account_file("alipay", account_name)
-    if not account_file.exists():
+    if not _credential_exists(account_file):
         return False
     return await alipay_cookie_auth(str(account_file))
 
@@ -700,12 +784,13 @@ async def upload_alipay_video(request: AlipayVideoUploadRequest) -> Path:
 
 async def login_weibo_account(account_name: str, headless: bool = True, qrcode_callback=None) -> dict:
     account_file = resolve_account_file("weibo", account_name)
-    return await weibo_setup(str(account_file), handle=True, return_detail=True, headless=headless, qrcode_callback=qrcode_callback)
+    result = await weibo_setup(str(account_file), handle=True, return_detail=True, headless=headless, qrcode_callback=qrcode_callback)
+    return _register_cli_login("weibo", account_name, result)
 
 
 async def check_weibo_account(account_name: str) -> bool:
     account_file = resolve_account_file("weibo", account_name)
-    if not account_file.exists():
+    if not _credential_exists(account_file):
         return False
     return await weibo_cookie_auth(str(account_file))
 
@@ -735,12 +820,13 @@ async def upload_weibo_video(request: WeiboVideoUploadRequest) -> Path:
 
 async def login_hupu_account(account_name: str, headless: bool = False, qrcode_callback=None) -> dict:
     account_file = resolve_account_file("hupu", account_name)
-    return await hupu_setup(str(account_file), handle=True, return_detail=True, headless=headless, qrcode_callback=qrcode_callback)
+    result = await hupu_setup(str(account_file), handle=True, return_detail=True, headless=headless, qrcode_callback=qrcode_callback)
+    return _register_cli_login("hupu", account_name, result)
 
 
 async def check_hupu_account(account_name: str) -> bool:
     account_file = resolve_account_file("hupu", account_name)
-    if not account_file.exists():
+    if not _credential_exists(account_file):
         return False
     return await hupu_cookie_auth(str(account_file))
 

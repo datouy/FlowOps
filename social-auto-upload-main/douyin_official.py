@@ -48,6 +48,10 @@ def _service(method: str, path: str, payload: dict[str, Any] | None = None, time
     try:
         result = response.json()
     except ValueError as exc:
+        if response.status_code >= 500:
+            raise ServiceUnavailable(
+                f"抖音官方 CLI 服务暂不可用（HTTP {response.status_code}）"
+            ) from exc
         raise ServiceRejected("抖音官方 CLI 服务返回了非 JSON 响应", 502) from exc
     if not isinstance(result, dict) or not result.get("ok"):
         message = str((result or {}).get("error") or "抖音官方 CLI 调用失败")
