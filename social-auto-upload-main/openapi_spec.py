@@ -201,6 +201,40 @@ def build_spec(server_url: str) -> dict:
                 "disabled": {"type": "boolean"},
             },
         },
+        "WebhookSubscriptionInput": {
+            "type": "object",
+            "required": ["event", "url"],
+            "properties": {
+                "event": {"type": "string", "minLength": 1, "maxLength": 120},
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "description": "Public HTTPS endpoint; loopback and private network targets are rejected.",
+                },
+                "secret": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "writeOnly": True,
+                    "description": "HMAC-SHA256 signing secret. It is never returned by the API.",
+                },
+            },
+        },
+        "WebhookUnsubscribeInput": {
+            "type": "object",
+            "required": ["event", "url"],
+            "properties": {
+                "event": {"type": "string"},
+                "url": {"type": "string", "format": "uri"},
+            },
+        },
+        "WebhookEmitInput": {
+            "type": "object",
+            "required": ["event"],
+            "properties": {
+                "event": {"type": "string", "minLength": 1, "maxLength": 120},
+                "data": {"type": "object", "additionalProperties": True},
+            },
+        },
         "DouyinOfficialConfigInput": {
             "type": "object",
             "required": ["clientKey", "redirectUri", "scopes"],
@@ -309,6 +343,13 @@ def build_spec(server_url: str) -> dict:
                 "responses": {"200": _json_response("JobEnvelope"), **common_errors},
             },
         },
+        "/api/v2/platforms": {
+            "get": {
+                "operationId": "listPlatformCapabilities",
+                "summary": "List the canonical platform names, limits, and capabilities",
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
         "/api/v2/douyin/official/status": {
             "get": {
                 "operationId": "getDouyinOfficialCliStatus",
@@ -382,6 +423,37 @@ def build_spec(server_url: str) -> dict:
                 "operationId": "requestDouyinOfficialOpenApi",
                 "summary": "Call an official open.douyin.com path with server-side authentication",
                 "requestBody": _request_body("DouyinOfficialRequestInput"),
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/webhooks": {
+            "get": {
+                "operationId": "listWebhookState",
+                "summary": "List webhook subscriptions and durable outbox counts",
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/webhooks/subscribe": {
+            "post": {
+                "operationId": "subscribeWebhook",
+                "summary": "Create or reactivate a durable webhook subscription",
+                "requestBody": _request_body("WebhookSubscriptionInput"),
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/webhooks/unsubscribe": {
+            "post": {
+                "operationId": "unsubscribeWebhook",
+                "summary": "Deactivate a webhook subscription",
+                "requestBody": _request_body("WebhookUnsubscribeInput"),
+                "responses": {"200": _json_response("JobEnvelope"), **common_errors},
+            },
+        },
+        "/api/v2/webhooks/emit": {
+            "post": {
+                "operationId": "emitWebhookEvent",
+                "summary": "Persist an event in the outbox and flush due deliveries",
+                "requestBody": _request_body("WebhookEmitInput"),
                 "responses": {"200": _json_response("JobEnvelope"), **common_errors},
             },
         },

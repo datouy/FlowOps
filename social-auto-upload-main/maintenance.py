@@ -12,8 +12,11 @@ from conf import BASE_DIR
 import ai_pack_jobs
 import ai_usage
 import daily_metrics
+import event_bus
 import job_events
+import publish_eligibility
 import runtime_guard
+import session_ledger
 from db_utils import connect
 from utils.storage_guard import storage_overview
 
@@ -39,7 +42,18 @@ def run_once() -> dict:
     result["jobEvents"] = job_events.prune(
         keep_days=_env_days("FLOWOPS_JOB_EVENT_RETENTION_DAYS", 30)
     )
+    result["webhookOutbox"] = event_bus.prune(
+        keep_days=_env_days("FLOWOPS_WEBHOOK_OUTBOX_RETENTION_DAYS", 30)
+    )
     result["packJobs"] = ai_pack_jobs.clear_cache()
+    result["sessionLedger"] = session_ledger.prune(
+        keep_days=_env_days("FLOWOPS_SESSION_LEDGER_RETENTION_DAYS", 400),
+        per_account=_env_days("FLOWOPS_SESSION_LEDGER_PER_ACCOUNT", 0),
+    )
+    result["publishChecks"] = publish_eligibility.prune(
+        keep_days=_env_days("FLOWOPS_PUBLISH_CHECKS_RETENTION_DAYS", 400),
+        per_account=_env_days("FLOWOPS_PUBLISH_CHECKS_PER_ACCOUNT", 0),
+    )
 
     patrol_days = _env_days("FLOWOPS_PATROL_RETENTION_DAYS", 90)
     if patrol_days:
