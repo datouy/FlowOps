@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -38,6 +39,78 @@ NEGATIVE_PATTERNS = (
     "骗", "骗子", "虚假", "垃圾", "避雷", "差评", "太差", "失望", "投诉",
     "退款", "退钱", "维权", "曝光", "坑人", "不推荐", "割韭菜", "黑心",
 )
+
+
+PUBLISH_RESULT_LABELS = (
+    ("success", "成功"),
+    ("failed", "失败"),
+    ("skipped", "跳过"),
+    ("cancelled", "取消"),
+    ("draft", "草稿"),
+    ("submitted", "已提交"),
+    ("processing", "处理中"),
+    ("scheduled", "已排期"),
+)
+
+
+def _friendly_error_text(value: Any) -> str:
+    """Turn a publish error into a short Chinese sentence safe for task lists."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    credential_problem = any(word in text for word in ("不存在", "失效", "登录", "无法读取", "损坏")) or any(
+        word in lowered for word in ("missing", "expired", "invalid", "decrypt", "corrupt", "not found")
+    )
+    if ("cookie" in lowered or "凭据" in text) and credential_problem:
+        return "登录凭据不存在或已失效，请重新登录"
+    base = str(BASE_DIR)
+    if base:
+        text = re.sub(re.escape(base), "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?:cookiesFile[\\/])[^\s，。；;]+", "本机凭据", text, flags=re.IGNORECASE)
+    text = re.sub(r"[A-Za-z]:\\[^\s，。；;]+", "本机文件", text)
+    text = re.sub(
+        r"(^|[\s(（:：])/(?:opt|app|home|root|srv|var|tmp|Users|private|mnt|data)/[^\s，。；;]+",
+        r"\1本机文件",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s+", " ", text).strip(" :：;；")
+
+
+def _friendly_publish_detail(result: Any, first_error: Any = "") -> str:
+    """Convert publish job count JSON into a readable Chinese work-item detail."""
+    parsed = result
+    if isinstance(result, str):
+        text = result.strip()
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                parsed = None
+        else:
+            parsed = None
+    if isinstance(parsed, dict) and any(key in parsed for key, _label in PUBLISH_RESULT_LABELS):
+        counts = []
+        for key, label in PUBLISH_RESULT_LABELS:
+            try:
+                count = int(parsed.get(key) or 0)
+            except (TypeError, ValueError):
+                count = 0
+            if count > 0:
+                counts.append(f"{label} {count} 项")
+        summary = "，".join(counts) or "暂无发布结果"
+        reason = _friendly_error_text(first_error)
+        tail = reason or "请到「发布记录」查看具体原因"
+        return f"{summary}；{tail}"[:300]
+    text = _friendly_error_text(result)
+    return (text or "请到「发布记录」查看具体原因")[:300]
+
+
+def _friendly_job_detail(status: str, result: Any, first_error: Any = "") -> str:
+    if status == "pending_review":
+        return "内容待审核，通过后可继续排期发布"
+    return _friendly_publish_detail(result, first_error)
 
 
 def _now() -> str:
@@ -505,6 +578,25 @@ def sync_work_items() -> int:
             "WHERE status IN ('failed','pending_review') ORDER BY id DESC LIMIT 1000"
         ).fetchall()]
         jobs = [row for row in access_scope.filter_jobs(jobs)]
+        item_errors: dict[int, str] = {}
+        if jobs:
+            try:
+                job_ids = [int(job["id"]) for job in jobs]
+                # 一次最多取 1000 个任务；较老的 SQLite 只有 999 个绑定变量，
+                # 分批查询既兼容旧环境，也避免一条超长 IN 语句拖慢同步。
+                for offset in range(0, len(job_ids), 400):
+                    chunk = job_ids[offset:offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    error_rows = conn.execute(
+                        "SELECT job_id,error FROM publish_items "
+                        f"WHERE job_id IN ({placeholders}) AND COALESCE(error,'')<>'' "
+                        "ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'skipped' THEN 1 ELSE 2 END, id DESC",
+                        chunk,
+                    ).fetchall()
+                    for row in error_rows:
+                        item_errors.setdefault(int(row["job_id"]), str(row["error"] or ""))
+            except Exception as exc:
+                logger.debug("读取发布失败原因失败，使用任务摘要: {}", exc)
         with dm_ops.get_conn() as dm_conn:
             for job in jobs:
                 status = str(job.get("status") or "")
@@ -521,7 +613,9 @@ def sync_work_items() -> int:
                 _upsert_work_item(
                     dm_conn, dedupe_key=key, item_type=item_type, source_type="job",
                     source_id=str(job["id"]), title=title + str(job.get("title") or "未命名任务"),
-                    detail=str(job.get("result") or "请进入对应模块处理")[:300],
+                    detail=_friendly_job_detail(
+                        status, job.get("result"), item_errors.get(int(job["id"]), ""),
+                    ),
                     priority=priority, due_at=job.get("created_at"), route=route,
                     payload={"jobId": job["id"], "status": status},
                 )

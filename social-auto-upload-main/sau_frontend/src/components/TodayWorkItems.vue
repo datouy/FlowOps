@@ -40,7 +40,7 @@
             <el-tag v-if="item.status === 'claimed'" size="small" type="success" effect="plain">处理中</el-tag>
             <el-tag v-if="isOverdue(item)" size="small" type="danger" effect="dark">超时</el-tag>
           </span>
-          <span class="item-detail">{{ item.detail || '进入对应模块处理' }}</span>
+          <span class="item-detail">{{ itemDetail(item) }}</span>
           <span class="item-meta">
             <span>{{ item.owner_name || '未认领' }}</span>
             <span v-if="item.due_at">截止 {{ shortDateTime(item.due_at) }}</span>
@@ -91,6 +91,7 @@ import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { workspaceApi } from '@/api/ops'
+import { formatPublishResult } from '@/utils/chineseLabels'
 import { useLivePolling } from '@/composables/useLivePolling'
 
 const router = useRouter()
@@ -242,6 +243,13 @@ function typeLabel(value) {
     lead_followup: '线索跟进', message_reply: '私信回复', comment_review: '评论处理',
     publish_failed: '发布失败', review: '内容审核', account_attention: '账号异常',
   })[value] || '运营任务'
+}
+
+function itemDetail(item) {
+  if (item.item_type === 'publish_failed') {
+    return formatPublishResult(item.detail)
+  }
+  return item.detail || '进入对应模块处理'
 }
 
 function typeTone(value) {

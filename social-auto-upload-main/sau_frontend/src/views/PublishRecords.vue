@@ -390,7 +390,9 @@
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="error" label="失败原因" min-width="160" show-overflow-tooltip />
+      <el-table-column label="失败原因" min-width="160" show-overflow-tooltip>
+        <template #default="s">{{ friendlyErrorText(s.row.error) || '—' }}</template>
+      </el-table-column>
     </el-table>
 
     <div v-if="view === 'jobs' && selectedJobIds.length" class="job-bulk-bar">
@@ -470,7 +472,9 @@
                     <span v-else class="muted-action">—</span>
                   </template>
                 </el-table-column>
-                <el-table-column prop="error" label="原因" min-width="220" show-overflow-tooltip />
+                <el-table-column label="原因" min-width="220" show-overflow-tooltip>
+                  <template #default="it">{{ friendlyErrorText(it.row.error) || '—' }}</template>
+                </el-table-column>
               </el-table>
               <div v-else class="job-items-hint">暂无子任务（旧任务未展开，或任务还在排队）</div>
             </template>
@@ -491,7 +495,9 @@
         </template>
       </el-table-column>
       <el-table-column prop="retry_count" label="重试" width="58" />
-      <el-table-column prop="result" label="结果/原因" min-width="190" show-overflow-tooltip />
+      <el-table-column label="结果/原因" min-width="190" show-overflow-tooltip>
+        <template #default="s">{{ formatJobResult(s.row) }}</template>
+      </el-table-column>
       <el-table-column label="操作" width="130">
         <template #default="s">
           <el-button
@@ -588,6 +594,14 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { http } from '@/utils/request'
 import { useAccountStore } from '@/stores/account'
 import { useLivePolling } from '@/composables/useLivePolling'
+import {
+  formatPublishResult,
+  friendlyErrorText,
+  publishItemStatusLabel,
+  publishJobStatusLabel,
+  publishJobStatusTone,
+  remotePostStatusLabel
+} from '@/utils/chineseLabels'
 
 const view = ref('overview')
 const accountStore = useAccountStore()
@@ -832,26 +846,18 @@ function formatTime(value) {
 }
 
 function jobStatusText(row) {
-  if (row.status === 'pending' && row.retry_count > 0) return '重试中'
-  if (row.status === 'pending') return '排队中'
-  if (row.status === 'running') return '发布中'
-  if (row.status === 'scheduled') return '等待定时'
-  if (row.status === 'processing') return '平台处理中'
-  if (row.status === 'submitted') return '已提交，未验证'
-  if (row.status === 'draft') return '草稿'
-  if (row.status === 'success') return '成功'
-  if (row.status === 'partial_success') return '部分成功'
-  if (row.status === 'cancelled') return '已取消'
-  if (row.status === 'rejected') return '已驳回'
-  return '失败'
+  return publishJobStatusLabel(row?.status, row?.retry_count)
 }
 
 function jobTagType(status) {
-  if (status === 'success') return 'success'
-  if (status === 'partial_success') return 'warning'
-  if (['running','pending','scheduled','processing','submitted'].includes(status)) return 'warning'
-  if (['cancelled','rejected','draft'].includes(status)) return 'info'
-  return 'danger'
+  return publishJobStatusTone(status)
+}
+
+function formatJobResult(row) {
+  const summary = formatPublishResult(row?.result, '')
+  const reason = friendlyErrorText(row?.error || row?.fail_reason || '')
+  if (summary && reason && !summary.includes(reason)) return `${summary}；${reason}`
+  return summary || reason || '—'
 }
 
 // ---- 子任务（账号级）明细 ----
@@ -861,26 +867,11 @@ const itemsLoading = ref({})
 const expandedJobIds = ref([])
 
 function itemStatusText(status) {
-  const map = {
-    pending: '待发布', scheduled: '等待定时', running: '发布中',
-    processing: '平台处理中', success: '成功', draft: '草稿',
-    failed: '失败', skipped: '已跳过', cancelled: '已取消',
-    // 平台没有发布后回查能力：已提交但未验证，既不是成功也不是失败。
-    submitted: '已提交，未验证',
-    // 进程在提交与写入结果之间崩溃：状态未知，需要人工确认。
-    uncertain: '状态未知，待确认',
-  }
-  return map[status] || status
+  return publishItemStatusLabel(status)
 }
 
 function postStateText(state) {
-  const map = {
-    draft: '草稿', scheduled: '已预约', uploading: '上传中', transcoding: '转码中',
-    review: '审核中', published: '已发表', failed: '审核失败', removed: '已下架',
-    unknown: '状态未知', submitted: '已提交，待回查', notfound: '未查到作品',
-    private: '非公开'
-  }
-  return map[state] || state || '—'
+  return remotePostStatusLabel(state)
 }
 
 function itemTagType(status) {
@@ -918,17 +909,11 @@ function canManageWorks(job) {
 
 function visibilityText(visibility) {
   const map = { public: '公开', draft: '草稿', private: '仅自己可见' }
-  return map[visibility] || '公开'
+  return map[visibility] || '未说明'
 }
 
 function recordStatusText(status) {
-    const labels = {
-    success: '成功', running: '进行中', processing: '平台处理中',
-    scheduled: '等待定时', draft: '草稿',
-    partial_success: '部分成功', failed: '失败', cancelled: '已取消',
-    rejected: '已驳回', submitted: '已提交，未验证',
-  }
-  return labels[status] || status || '—'
+  return status ? publishJobStatusLabel(status) : '—'
 }
 
 async function onExpandJob(row, expandedRows) {
