@@ -59,7 +59,7 @@
 
             <div v-if="activeAccounts.length > 0" class="account-list">
               <el-table :data="activeAccounts" row-key="id" class="account-table">
-                <el-table-column label="账号" min-width="220">
+                <el-table-column label="账号" min-width="190">
                   <template #default="scope">
                     <div class="account-identity">
                       <el-avatar
@@ -77,7 +77,7 @@
                     </div>
                   </template>
                 </el-table-column>
-                <el-table-column label="运行状态" width="108">
+                <el-table-column label="运行状态" width="100">
                   <template #default="scope">
                     <div class="runtime-cell">
                       <button
@@ -105,7 +105,7 @@
                     </div>
                   </template>
                 </el-table-column>
-                <el-table-column label="健康与保活" min-width="270">
+                <el-table-column label="健康与保活" min-width="240">
                   <template #default="scope">
                     <div class="health-session-cell">
                       <div class="health-summary">
@@ -129,7 +129,7 @@
                         >复检</el-button>
                       </div>
                       <div class="health-detail">
-                        <span>{{ sessionOutcomeText(scope.row) }}</span>
+                        <span>{{ accountIssueText(scope.row) || sessionOutcomeText(scope.row) }}</span>
                         <span v-if="isSharedSession(scope.row)">共用登录</span>
                         <span class="health-detail-spacer" />
                         <el-tooltip :content="sessionTooltip(scope.row)" placement="top">
@@ -191,7 +191,7 @@
                     </div>
                   </template>
                 </el-table-column>
-                <el-table-column label="操作" width="150" align="right">
+                <el-table-column label="操作" width="160" align="right">
                   <template #default="scope">
                     <div class="row-actions">
                       <el-button size="small" @click="handleEdit(scope.row)">编辑</el-button>
@@ -222,6 +222,110 @@
                   </template>
                 </el-table-column>
               </el-table>
+
+              <div class="account-mobile-list" aria-label="账号卡片列表">
+                <article
+                  v-for="account in activeAccounts"
+                  :key="account.id"
+                  class="account-mobile-card"
+                  :class="{ 'is-attention': accountNeedsAttention(account) }"
+                >
+                  <header class="account-mobile-card__head">
+                    <div class="account-identity">
+                      <el-avatar
+                        :size="38"
+                        class="account-avatar"
+                        :style="{ background: 'linear-gradient(135deg, #a64b2a, #7b321d)' }"
+                      >{{ avatarText(account.name) }}</el-avatar>
+                      <div class="account-copy">
+                        <div class="account-title">
+                          <strong>{{ account.name }}</strong>
+                          <el-tag size="small" effect="plain">{{ account.platform }}</el-tag>
+                        </div>
+                        <span class="account-meta">{{ account.identity || '身份待识别' }}</span>
+                      </div>
+                    </div>
+                    <div class="account-mobile-status">
+                      <button
+                        class="status-value"
+                        :class="statusClass(account.status)"
+                        :disabled="!isStatusClickable(account.status)"
+                        :aria-label="isStatusClickable(account.status) ? '账号异常，重新登录' : account.status"
+                        @click="handleStatusClick(account)"
+                      >
+                        <el-icon v-if="account.status === '验证中'" class="is-loading"><Loading /></el-icon>
+                        <span v-else class="status-square" aria-hidden="true" />
+                        {{ account.status }}
+                      </button>
+                      <el-tag
+                        :type="account.automation?.paused ? 'danger' : 'success'"
+                        effect="plain"
+                        size="small"
+                      >{{ account.automation?.paused ? '自动已暂停' : '自动运行中' }}</el-tag>
+                    </div>
+                  </header>
+
+                  <p v-if="accountIssueText(account)" class="account-mobile-issue">
+                    {{ accountIssueText(account) }}
+                  </p>
+
+                  <div class="account-mobile-health">
+                    <div>
+                      <span>登录窗口</span>
+                      <strong :class="sessionDaysClass(account)">{{ sessionDaysText(account) }}</strong>
+                    </div>
+                    <div>
+                      <span>上次校验</span>
+                      <strong>{{ shortTime(account.lastCheckAt) || '尚未校验' }}</strong>
+                    </div>
+                    <div>
+                      <span>保活结果</span>
+                      <strong>{{ sessionOutcomeText(account) }}</strong>
+                    </div>
+                  </div>
+
+                  <details v-if="attentionCapabilities(account).length" class="account-mobile-capabilities">
+                    <summary>{{ attentionCapabilities(account).length }} 项能力需关注</summary>
+                    <ul>
+                      <li v-for="capability in attentionCapabilities(account)" :key="capability.key">
+                        <span>{{ capability.label }} · {{ capability.stateLabel }}</span>
+                        <em>{{ capability.reason || '暂无说明' }}</em>
+                      </li>
+                    </ul>
+                  </details>
+                  <p v-else class="account-mobile-ok">已接入能力正常</p>
+
+                  <footer class="account-mobile-actions">
+                    <el-button size="small" :loading="checkingAccountId === account.id" @click="handleCheckAccount(account)">复检</el-button>
+                    <el-button v-if="needsDmProbe(account)" size="small" :loading="dmProbingId === account.id" @click="handleProbeDm(account)">检测私信</el-button>
+                    <el-button size="small" :loading="publishCheckingId === account.id" @click="handlePublishCheck(account)">发布自检</el-button>
+                    <el-button size="small" @click="handleEdit(account)">编辑</el-button>
+                    <el-dropdown trigger="click" @command="command => handleMoreCommand(command, account)">
+                      <el-button size="small">
+                        更多
+                        <el-icon><ArrowDown /></el-icon>
+                      </el-button>
+                      <template #dropdown>
+                        <el-dropdown-menu>
+                          <el-dropdown-item command="download">下载 Cookie</el-dropdown-item>
+                          <el-dropdown-item command="upload">上传 Cookie</el-dropdown-item>
+                          <el-dropdown-item command="environment">发布环境</el-dropdown-item>
+                          <el-dropdown-item
+                            :command="account.automation?.paused ? 'resume-automation' : 'pause-automation'"
+                          >
+                            {{ account.automation?.paused ? '恢复自动动作' : '暂停自动动作' }}
+                          </el-dropdown-item>
+                          <el-dropdown-item v-if="account.platform === '视频号'" command="seed">补登频道</el-dropdown-item>
+                          <el-dropdown-item v-if="INTERACTIVE_PLATFORMS[account.platform]" command="relogin">
+                            {{ account.platform === '小红书' ? '重新登录主站' : '重新登录' }}
+                          </el-dropdown-item>
+                          <el-dropdown-item command="delete" divided class="danger-item">删除账号</el-dropdown-item>
+                        </el-dropdown-menu>
+                      </template>
+                    </el-dropdown>
+                  </footer>
+                </article>
+              </div>
             </div>
 
             <div v-else class="empty-data">
@@ -972,6 +1076,13 @@ const sessionOutcomeText = (row) => {
   const outcome = row?.session?.lastOutcome
   if (!outcome) return '尚未触达'
   return SESSION_OUTCOME_LABELS[outcome] || outcome
+}
+
+const accountIssueText = (row) => {
+  if (row?.errorKind === 'credential_undecryptable') {
+    return '登录凭据无法读取，请重新登录该账号'
+  }
+  return String(row?.failReason || '').trim()
 }
 
 const sessionTooltip = (row) => {
@@ -2706,6 +2817,145 @@ onBeforeUnmount(() => {
     }
   }
 
+  .account-mobile-list {
+    display: none;
+  }
+
+  .account-mobile-card {
+    padding: 14px;
+    border: 1px solid $border-lighter;
+    border-radius: 12px;
+    background: $paper;
+
+    &.is-attention {
+      border-color: #ead6cf;
+      box-shadow: inset 3px 0 0 $primary-color;
+    }
+  }
+
+  .account-mobile-card__head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .account-mobile-card__head .account-identity {
+    flex: 1 1 170px;
+  }
+
+  .account-mobile-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .account-mobile-issue {
+    margin: 10px 0 0;
+    padding: 8px 10px;
+    color: $danger-color;
+    border: 1px solid #efd6d4;
+    border-radius: 8px;
+    background: $danger-color-soft;
+    font-size: 12px;
+    line-height: 1.55;
+  }
+
+  .account-mobile-health {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 12px;
+    padding: 10px 0;
+    border-top: 1px solid $border-lighter;
+    border-bottom: 1px solid $border-lighter;
+
+    > div {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    span {
+      color: $text-secondary;
+      font-size: 11px;
+    }
+
+    strong {
+      color: $text-regular;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.4;
+    }
+  }
+
+  .account-mobile-capabilities {
+    margin-top: 10px;
+    color: $text-secondary;
+    font-size: 12px;
+
+    summary {
+      color: $warning-color;
+      cursor: pointer;
+    }
+
+    ul {
+      display: grid;
+      gap: 6px;
+      margin: 8px 0 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    li {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 7px 9px;
+      border-radius: 7px;
+      background: $bg-color-raised;
+    }
+
+    li span {
+      color: $text-regular;
+      font-weight: 500;
+    }
+
+    li em {
+      color: $text-secondary;
+      font-size: 11px;
+      font-style: normal;
+      line-height: 1.5;
+    }
+  }
+
+  .account-mobile-ok {
+    margin: 10px 0 0;
+    color: $success-color;
+    font-size: 12px;
+  }
+
+  .account-mobile-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid $border-lighter;
+
+    :deep(.el-button + .el-button) {
+      margin-left: 0;
+    }
+
+    :deep(.danger-item) {
+      color: $danger-color;
+    }
+  }
+
   .account-identity {
     display: flex;
     align-items: center;
@@ -2979,6 +3229,24 @@ onBeforeUnmount(() => {
     line-height: 1;
   }
 
+  // 设置页左侧还有分类导航，常见 1366/1440 笔记本里表格实际只剩约 900px。
+  // 账号行包含健康、能力与操作三组信息，这时切到卡片比继续压缩列宽更好读。
+  @media (max-width: 1500px) {
+    .account-table {
+      display: none;
+    }
+
+    .account-mobile-list {
+      display: grid;
+      gap: 10px;
+      padding: 0 16px 16px;
+    }
+
+    .table-scroll-hint {
+      display: none;
+    }
+  }
+
   @media (max-width: 760px) {
     .account-tabs {
       .account-tabs-nav {
@@ -2997,9 +3265,6 @@ onBeforeUnmount(() => {
       }
     }
 
-    .table-scroll-hint {
-      display: block;
-    }
   }
 
   .official-login-note {

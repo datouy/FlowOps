@@ -143,13 +143,13 @@
         <div class="panel-heading">
           <div>
             <h2 id="trend-title">近期数据</h2>
-            <p>近 7 天内容表现与播放快照</p>
+            <p>近 7 天每日新增播放</p>
           </div>
           <el-button text @click="router.push('/insights?view=overview')">查看洞察</el-button>
         </div>
 
         <div class="trend-summary">
-          <div><span>近 7 日播放</span><strong class="mono">{{ compactNumber(weekPlays) }}</strong></div>
+          <div><span>近 7 日新增</span><strong class="mono">{{ compactNumber(weekPlays) }}</strong></div>
           <div><span>近 7 日点赞</span><strong class="mono">{{ compactNumber(weekLikes) }}</strong></div>
           <div><span>近 7 日评论</span><strong class="mono">{{ compactNumber(weekComments) }}</strong></div>
           <div><span>累计播放</span><strong class="mono">{{ compactNumber(cumulativePlays) }}</strong></div>
@@ -157,11 +157,13 @@
 
         <div class="trend-chart" role="img" :aria-label="trendAriaLabel">
           <div v-for="day in recentSeries" :key="day.date" class="trend-day">
-            <span class="bar-value mono">{{ day.plays ? compactNumber(day.plays) : '—' }}</span>
+            <span class="bar-value mono">
+              {{ day.hasSnapshot && day.hasDeltaBaseline !== false ? compactNumber(day.playsDelta) : '—' }}
+            </span>
             <div class="bar-rail">
               <span
                 class="bar-fill"
-                :class="{ 'is-missing': !day.hasSnapshot }"
+                :class="{ 'is-missing': !day.hasSnapshot || day.hasDeltaBaseline === false }"
                 :style="{ height: barHeight(day) + '%' }"
               />
             </div>
@@ -169,7 +171,7 @@
           </div>
         </div>
         <p class="data-note">
-          7 天中 {{ coverageDays }} 天有数据快照（覆盖率 {{ coveragePercent }}%）。缺日显示为“—”，不会用累计值补造趋势。
+          7 天中 {{ coverageDays }} 天有数据快照（覆盖率 {{ coveragePercent }}%）。柱子表示各账号较上一份快照的新增播放；缺日或尚无历史基线时显示“—”。
         </p>
       </article>
 
@@ -277,6 +279,7 @@ import { http } from '@/utils/request'
 import { useAccountStore } from '@/stores/account'
 import { useLivePolling } from '@/composables/useLivePolling'
 import TodayWorkItems from '@/components/TodayWorkItems.vue'
+import { friendlyErrorText } from '@/utils/chineseLabels'
 
 const router = useRouter()
 const accountStore = useAccountStore()
@@ -345,7 +348,7 @@ const syncIssueCount = computed(() => syncRows.value.reduce((total, platform) =>
 const syncMissingCount = computed(() => syncRows.value.filter(platform => platform.noAccounts).length)
 
 const recentSeries = computed(() => dailyStats.value.series?.series || [])
-const chartMax = computed(() => Math.max(1, ...recentSeries.value.map(day => Number(day.plays || 0))))
+const chartMax = computed(() => Math.max(1, ...recentSeries.value.map(day => Number(day.playsDelta || 0))))
 const weekWindow = computed(() => dailyStats.value.delta?.inWindow || {})
 const weekPlays = computed(() => Number(weekWindow.value.plays || 0))
 const weekLikes = computed(() => Number(weekWindow.value.likes || 0))
@@ -361,7 +364,13 @@ const cumulativePlays = computed(() => cumulativeTotals.value.plays)
 const coverageDays = computed(() => Number(dailyStats.value.coverage?.daysWithData || 0))
 const coveragePercent = computed(() => Number(dailyStats.value.coverage?.coverage || 0).toFixed(1))
 const trendAriaLabel = computed(() => recentSeries.value.map(day => (
-  shortDay(day.date) + ' ' + (day.hasSnapshot ? compactNumber(day.plays) : '无快照')
+  shortDay(day.date) + ' ' + (
+    !day.hasSnapshot
+      ? '无快照'
+      : day.hasDeltaBaseline === false
+        ? '待建立可比基线'
+        : '新增播放 ' + compactNumber(day.playsDelta)
+  )
 )).join('，'))
 
 const cockpitMetrics = computed(() => [
@@ -421,7 +430,7 @@ const cockpitMetrics = computed(() => [
   },
   {
     key: 'plays',
-    label: '近 7 日播放',
+    label: '近 7 日新增播放',
     value: compactNumber(weekPlays.value),
     unit: '',
     detail: '累计 ' + compactNumber(cumulativePlays.value),
@@ -540,6 +549,7 @@ function accountTone(status) {
 }
 
 function accountIssue(account) {
+  if (account.errorKind === 'credential_undecryptable') return '登录凭据损坏，请重新登录'
   const labels = { login: '登录', publish: '发布', dm: '私信', comments: '评论', verification: '回查' }
   const issues = Object.entries(account.capabilities || {})
     .filter(([key, value]) => key !== 'identity' && value && value.ok === false)
@@ -569,8 +579,8 @@ function syncDetail(platform) {
   ))
   if (platform.noAccounts) return '添加账号后可开始同步'
   if (platform.running) return '正在读取最新消息'
-  if (accountError?.lastError) return accountError.lastError
-  if (platform.lastError) return platform.lastError
+  if (accountError?.lastError) return friendlyErrorText(accountError.lastError)
+  if (platform.lastError) return friendlyErrorText(platform.lastError)
   if (platform.lastSuccessAt) return '最近成功 ' + shortDateTime(platform.lastSuccessAt)
   return platform.enabled ? '已开启，等待首次同步' : '同步已暂停'
 }
@@ -592,8 +602,8 @@ function shortDay(value) {
 }
 
 function barHeight(day) {
-  if (!day.hasSnapshot) return 4
-  return Math.max(4, Math.round((Number(day.plays || 0) / chartMax.value) * 100))
+  if (!day.hasSnapshot || day.hasDeltaBaseline === false) return 4
+  return Math.max(4, Math.round((Number(day.playsDelta || 0) / chartMax.value) * 100))
 }
 
 function openLead(lead) {

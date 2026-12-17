@@ -2,8 +2,8 @@
   <div class="official-console">
     <header class="console-bar">
       <div class="console-title">
-        <strong>官方私信窗口</strong>
-        <span>在项目里直接看、直接点抖音创作者中心的私信页（真实浏览器，不是 iframe）</span>
+        <h1>官方私信窗口</h1>
+        <span>在云策内查看并操作抖音创作者中心私信，每个账号使用独立的登录会话。</span>
       </div>
       <div class="console-actions">
         <el-select
@@ -54,7 +54,7 @@
       />
       <div v-else class="console-empty">
         <p>选择账号后点「打开窗口」</p>
-        <p class="hint">首次打开要等抖音创作者中心启动，实测 60~90 秒，画面会逐步刷出来。</p>
+        <p class="hint">首次打开通常需要 1～2 分钟，请保持页面打开，画面会自动载入。</p>
       </div>
     </div>
 
@@ -62,7 +62,7 @@
       <el-input
         v-model="text"
         size="small"
-        placeholder="在这里输入文字，回车发送到页面输入框"
+        placeholder="输入文字后按回车，内容会填入当前页面"
         :disabled="!sessionId"
         @keyup.enter="sendText"
       />
@@ -143,7 +143,7 @@ async function openSession() {
     frameVersion.value = -1
     lastFrameVersion = -1
     startPolling({ forceFrame: true })
-    ElMessage.success('窗口已打开，首屏可能需要 60~90 秒')
+    ElMessage.success('窗口正在打开，首次载入可能需要 1～2 分钟')
   } catch (error) {
     lastError.value = error?.message || '打开失败'
   } finally {
@@ -390,8 +390,11 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 2px;
 
-  strong {
+  h1 {
+    margin: 0;
     font-size: 16px;
+    font-weight: 600;
+    line-height: 1.35;
     color: var(--el-text-color-primary);
   }
 
@@ -473,5 +476,28 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .console-actions {
+    width: 100%;
+    flex-wrap: wrap;
+
+    .account-select {
+      width: 100%;
+    }
+  }
+
+  .console-input {
+    flex-wrap: wrap;
+
+    :deep(.el-input) {
+      flex: 1 1 100%;
+    }
+  }
+
+  .console-status {
+    flex-wrap: wrap;
+  }
 }
 </style>

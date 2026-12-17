@@ -8,7 +8,7 @@
       <div v-if="activeView === 'leads'" class="page-heading__actions">
         <el-button :loading="roiRefreshing" @click="refreshRoi">刷新</el-button>
         <el-button @click="exportRoi('csv')">导出 CSV</el-button>
-        <el-button @click="exportRoi('xlsx')">导出 XLSX</el-button>
+        <el-button @click="exportRoi('xlsx')">导出 Excel</el-button>
         <el-button type="primary" :loading="roiPushing" @click="pushRoi">推送日报</el-button>
       </div>
     </header>
@@ -78,9 +78,9 @@ async function pushRoi() {
   roiPushing.value = true
   try {
     const response = await opsApi.roiPush()
-    ElMessage.success(response.data?.pushed ? 'ROI 日报已推送' : '推送通道未配置，已记录审计')
+    ElMessage.success(response.data?.pushed ? '投入产出日报已推送' : '推送通道未配置，已记录操作')
   } catch (error) {
-    ElMessage.error(`ROI 日报推送失败：${error?.message || error}`)
+    ElMessage.error(`投入产出日报推送失败：${error?.message || error}`)
   } finally {
     roiPushing.value = false
   }

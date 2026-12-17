@@ -1,11 +1,11 @@
 <template>
   <div class="roi-page">
     <div v-if="!embedded" class="page-head">
-      <div><h2>Campaign 工作台</h2><p class="sub">活动目标、参与内容、线索、成交与 ROI 归因</p></div>
+      <div><h2>营销活动</h2><p class="sub">活动目标、参与内容、线索、成交与投入产出归因</p></div>
       <div class="head-actions">
         <el-button @click="load" :loading="loading">刷新</el-button>
         <el-button @click="doExport('csv')">导出CSV</el-button>
-        <el-button @click="doExport('xlsx')">导出XLSX</el-button>
+        <el-button @click="doExport('xlsx')">导出 Excel</el-button>
         <el-button type="primary" @click="push" :loading="pushing">推送日报</el-button>
       </div>
     </div>
@@ -21,21 +21,21 @@
     </el-card>
 
     <el-card shadow="never" style="margin-top:14px">
-      <el-table :data="rows" v-loading="loading">
+      <el-table :data="rows" v-loading="loading" empty-text="还没有活动，先在上方新建一个活动">
         <el-table-column prop="name" label="活动" min-width="140" show-overflow-tooltip />
         <el-table-column prop="goal" label="目标" min-width="140" show-overflow-tooltip />
         <el-table-column prop="budget" label="预算" width="100" />
         <el-table-column prop="contentCount" label="内容" width="70" />
         <el-table-column prop="leads" label="线索" width="70" />
         <el-table-column prop="dealAmount" label="成交额" width="110" />
-        <el-table-column label="ROI" width="90">
+        <el-table-column label="投入产出比" width="100">
           <template #default="s">
             <span v-if="s.row.roi != null" :class="s.row.roi >= 0 ? 'roi-pos' : 'roi-neg'">{{ s.row.roi }}</span>
             <span v-else>—</span>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="90">
-          <template #default="s"><el-tag size="small" :type="statusType(s.row.status)">{{ s.row.status }}</el-tag></template>
+          <template #default="s"><el-tag size="small" :type="statusType(s.row.status)">{{ campaignStatusLabel(s.row.status) }}</el-tag></template>
         </el-table-column>
         <el-table-column label="操作" width="240" fixed="right">
           <template #default="s">
@@ -80,7 +80,7 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="dealDialog" title="记录成交" width="480px">
+    <el-dialog v-model="dealDialog" title="记录成交" width="min(480px, calc(100vw - 32px))">
       <el-form label-position="top">
         <el-form-item label="成交线索">
           <el-select v-model="dealForm.contactId" filterable remote :remote-method="searchContacts" :loading="contactLoading" placeholder="搜索联系人" style="width:100%">
@@ -106,6 +106,7 @@ import { opsApi } from '@/api/ops'
 import { campaignApi } from '@/api/growth'
 import { dmApi } from '@/api/dm'
 import { API_BASE, withToken } from '@/config'
+import { campaignStatusLabel } from '@/utils/chineseLabels'
 
 const loading = ref(false)
 const pushing = ref(false)
@@ -213,7 +214,7 @@ function doExport(fmt) {
 
 async function push() {
   pushing.value = true
-  try { const r = await opsApi.roiPush(); ElMessage.success(r.data?.pushed ? '已推送' : '推送通道未配置，已记审计') }
+  try { const r = await opsApi.roiPush(); ElMessage.success(r.data?.pushed ? '已推送' : '推送通道未配置，已记录操作') }
   finally { pushing.value = false }
 }
 

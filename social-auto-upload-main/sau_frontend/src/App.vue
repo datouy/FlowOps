@@ -1,4 +1,5 @@
 <template>
+  <el-config-provider :locale="zhCn">
   <div
     v-if="!accessReady && !accessDialog && !passwordDialog"
     class="boot-screen"
@@ -259,11 +260,13 @@
       <el-button type="primary" :loading="checking" @click="submitPasswordChange">保存并重新登录</el-button>
     </template>
   </el-dialog>
+  </el-config-provider>
 </template>
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { setAccessToken } from '@/config'
 import { http, rememberRefreshToken, setRefreshToken } from '@/utils/request'
 import { userApi } from '@/api/user'

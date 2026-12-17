@@ -33,40 +33,69 @@
       </div>
       
       <div v-if="filteredMaterials.length > 0" class="material-list">
-        <el-table :data="filteredMaterials" style="width: 100%">
-          <el-table-column prop="uuid" label="UUID" width="180" />
-          <el-table-column prop="filename" label="文件名" width="300" />
-          <el-table-column label="发布状态" width="100">
-            <template #default="scope">
-              <el-tag size="small" :type="publishedFiles.has(scope.row.filename) ? 'success' : 'info'">
-                {{ publishedFiles.has(scope.row.filename) ? '已发布' : '未发布' }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="tags" label="标签" width="150" show-overflow-tooltip />
-          <el-table-column label="重复" width="80">
-            <template #default="scope">
-              <el-tag v-if="scope.row.duplicate" size="small" type="warning">重复</el-tag>
-              <span v-else>—</span>
-            </template>
-          </el-table-column>
-          <el-table-column prop="filesize" label="文件大小" width="120">
-            <template #default="scope">
-              {{ scope.row.filesize }} MB
-            </template>
-          </el-table-column>
-          <el-table-column prop="upload_time" label="上传时间" width="180" />
-          <el-table-column prop="uploaded_by" label="上传人" width="150">
-            <template #default="scope">{{ scope.row.uploaded_by || '历史未记录' }}</template>
-          </el-table-column>
-          <el-table-column label="操作">
-            <template #default="scope">
-              <el-button size="small" @click="handlePreview(scope.row)">预览</el-button>
-              <el-button size="small" @click="openTags(scope.row)">标签</el-button>
-              <el-button size="small" type="danger" @click="handleDelete(scope.row)">删除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
+        <div class="material-table-wrap">
+          <el-table :data="filteredMaterials" style="width: 100%">
+            <el-table-column prop="filename" label="文件" min-width="220" show-overflow-tooltip />
+            <el-table-column label="状态" width="112">
+              <template #default="scope">
+                <div class="material-status-tags">
+                  <el-tag size="small" :type="publishedFiles.has(scope.row.filename) ? 'success' : 'info'">
+                    {{ publishedFiles.has(scope.row.filename) ? '已发布' : '未发布' }}
+                  </el-tag>
+                  <el-tag v-if="scope.row.duplicate" size="small" type="warning">重复</el-tag>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column prop="tags" label="标签" min-width="110" show-overflow-tooltip>
+              <template #default="scope">{{ scope.row.tags || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="大小" width="80">
+              <template #default="scope">{{ scope.row.filesize }} MB</template>
+            </el-table-column>
+            <el-table-column label="上传信息" min-width="150">
+              <template #default="scope">
+                <div class="upload-meta">
+                  <span>{{ scope.row.upload_time }}</span>
+                  <small>{{ scope.row.uploaded_by || '历史未记录' }}</small>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="180" fixed="right">
+              <template #default="scope">
+                <div class="material-row-actions">
+                  <el-button size="small" @click="handlePreview(scope.row)">预览</el-button>
+                  <el-button size="small" @click="openTags(scope.row)">标签</el-button>
+                  <el-button size="small" type="danger" plain @click="handleDelete(scope.row)">删除</el-button>
+                </div>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
+        <div class="material-mobile-list" aria-label="素材列表">
+          <article v-for="row in filteredMaterials" :key="row.id || row.uuid || row.filename" class="material-mobile-card">
+            <header class="material-mobile-card__head">
+              <strong :title="row.uuid || row.filename">{{ row.filename }}</strong>
+              <div class="material-status-tags">
+                <el-tag size="small" :type="publishedFiles.has(row.filename) ? 'success' : 'info'">
+                  {{ publishedFiles.has(row.filename) ? '已发布' : '未发布' }}
+                </el-tag>
+                <el-tag v-if="row.duplicate" size="small" type="warning">重复</el-tag>
+              </div>
+            </header>
+            <p class="material-mobile-card__tags">标签：{{ row.tags || '未设置' }}</p>
+            <div class="material-mobile-card__meta">
+              <span>{{ row.filesize }} MB</span>
+              <span>{{ row.upload_time }}</span>
+              <span>{{ row.uploaded_by || '上传人未记录' }}</span>
+            </div>
+            <div class="material-mobile-card__actions">
+              <el-button size="small" @click="handlePreview(row)">预览</el-button>
+              <el-button size="small" @click="openTags(row)">编辑标签</el-button>
+              <el-button size="small" type="danger" plain @click="handleDelete(row)">删除</el-button>
+            </div>
+          </article>
+        </div>
       </div>
       
       <div v-else class="empty-data">
@@ -87,7 +116,7 @@
     <el-dialog
       v-model="uploadDialogVisible"
       title="上传素材"
-      width="40%"
+      width="min(640px, calc(100vw - 32px))"
       @close="handleUploadDialogClose"
     >
       <div class="upload-form">
@@ -152,7 +181,7 @@
     <el-dialog
       v-model="previewDialogVisible"
       title="素材预览"
-      width="50%"
+      width="min(860px, calc(100vw - 32px))"
       :top="'10vh'"
     >
       <div class="preview-container" v-if="currentMaterial">
@@ -173,14 +202,14 @@
         </div>
       </div>
     </el-dialog>
-    <el-dialog v-model="tagDialog" title="编辑素材标签" width="420px">
+    <el-dialog v-model="tagDialog" title="编辑素材标签" width="min(420px, calc(100vw - 32px))">
       <el-input v-model="tagText" placeholder="多个标签用逗号分隔，例如：桂林,秋季,纯玩" />
       <template #footer>
         <el-button @click="tagDialog=false">取消</el-button>
         <el-button type="primary" @click="saveTags">保存</el-button>
       </template>
     </el-dialog>
-    <el-dialog v-model="cleanupDialog" title="清理未使用素材" width="620px">
+    <el-dialog v-model="cleanupDialog" title="清理未使用素材" width="min(620px, calc(100vw - 32px))">
       <div class="cleanup-head">
         <span>清理超过</span>
         <el-input-number v-model="cleanupDays" :min="0" :max="365" @change="loadUnused" />
@@ -547,7 +576,9 @@ onMounted(() => {
 })
 </script>
 
-<style scoped>
+<style scoped lang="scss">
+@use '@/styles/variables.scss' as *;
+
 .material-management {
   padding: 8px 4px;
 }
@@ -590,6 +621,33 @@ onMounted(() => {
   background: #fff;
   padding: 16px;
   border-radius: 8px;
+}
+
+.material-status-tags,
+.material-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.material-row-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.upload-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.upload-meta small {
+  color: $text-secondary;
+  font-size: 12px;
+}
+
+.material-mobile-list {
+  display: none;
 }
 
 .empty-data {
@@ -649,6 +707,66 @@ onMounted(() => {
 
   .status-filter :deep(.el-radio-button) {
     flex: 1;
+  }
+}
+
+@media (max-width: 760px) {
+  .material-table-wrap {
+    display: none;
+  }
+
+  .material-mobile-list {
+    display: grid;
+    gap: 10px;
+  }
+
+  .material-mobile-card {
+    padding: 14px;
+    border: 1px solid $border-lighter;
+    border-radius: 12px;
+    background: $paper;
+  }
+
+  .material-mobile-card__head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .material-mobile-card__head strong {
+    min-width: 0;
+    color: $text-primary;
+    font-size: 14px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  .material-mobile-card__tags {
+    margin: 8px 0 0;
+    color: $text-secondary;
+    font-size: 12px;
+    line-height: 1.55;
+  }
+
+  .material-mobile-card__meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-top: 8px;
+    color: $text-secondary;
+    font-size: 12px;
+  }
+
+  .material-mobile-card__actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+
+  .material-mobile-card__actions :deep(.el-button + .el-button) {
+    margin-left: 0;
   }
 }
 </style>

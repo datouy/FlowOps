@@ -27,9 +27,27 @@
         <h3>最近操作</h3>
         <span class="mono">{{ audits.length }}</span>
       </div>
-      <el-table :data="audits.slice(0, 10)" size="small">
-        <el-table-column prop="action" label="操作" min-width="180" />
-        <el-table-column prop="user" label="用户" width="120" />
+      <el-table :data="audits.slice(0, 10)" size="small" empty-text="暂无操作记录">
+        <el-table-column label="操作" min-width="160">
+          <template #default="scope">
+            <el-tooltip :content="scope.row.action" placement="top">
+              <span>{{ auditActionLabel(scope.row.action) }}</span>
+            </el-tooltip>
+          </template>
+        </el-table-column>
+        <el-table-column label="对象" min-width="130" show-overflow-tooltip>
+          <template #default="scope">{{ scope.row.target || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="操作人" width="110">
+          <template #default="scope">{{ actorLabel(scope.row.user) }}</template>
+        </el-table-column>
+        <el-table-column label="结果" width="76">
+          <template #default="scope">
+            <el-tag :type="Number(scope.row.ok) === 0 ? 'danger' : 'success'" size="small">
+              {{ Number(scope.row.ok) === 0 ? '失败' : '成功' }}
+            </el-tag>
+          </template>
+        </el-table-column>
         <el-table-column prop="created_at" label="时间" width="170" />
       </el-table>
     </div>
@@ -49,6 +67,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { opsApi } from '@/api/ops'
+import { auditActionLabel } from '@/utils/chineseLabels'
 
 defineProps({ embedded: Boolean })
 const loading = ref(false)
@@ -56,6 +75,7 @@ const execData = ref({})
 const serialData = ref({})
 const fpData = ref({})
 const rbacData = ref({})
+const rbacLoaded = ref(false)
 const audits = ref([])
 
 const healthItems = computed(() => {
@@ -63,17 +83,36 @@ const healthItems = computed(() => {
   const pool = execData.value.pool || serialData.value.pool || {}
   const problems = fpData.value.problems || []
   const rate = serialData.value.rateLimit || {}
+  const rbacReady = Boolean(rbacData.value.ready)
+  const rbacDisabled = rbacLoaded.value && rbacData.value.authConfigured === false
   return [
     { key: 'executor', label: '发布执行器', detail: running.length ? `${running.length} 个任务运行中` : '空闲', state: running.length ? '运行中' : '正常', tone: 'good' },
     { key: 'browser', label: '账号浏览器', detail: `${Number(pool.active || pool.inUse || 0)} 个使用中`, state: '正常', tone: 'good' },
-    { key: 'fingerprint', label: '账号环境', detail: problems.length ? problems.join('、') : '检查通过', state: problems.length ? '需检查' : '正常', tone: problems.length ? 'warning' : 'good' },
+    { key: 'fingerprint', label: '账号环境', detail: problems.length ? problems.map(friendlyProblem).join('、') : '检查通过', state: problems.length ? '需检查' : '正常', tone: problems.length ? 'warning' : 'good' },
     { key: 'rate', label: '发布频率', detail: rate.reason || '未触发限制', state: rate.blocked ? '受限' : '正常', tone: rate.blocked ? 'warning' : 'good' },
-    { key: 'permissions', label: '权限与审计', detail: rbacData.value.ready ? '已启用' : '读取中', state: rbacData.value.ready ? '正常' : '未知', tone: rbacData.value.ready ? 'good' : 'neutral' }
+    {
+      key: 'permissions', label: '权限与审计',
+      detail: rbacReady ? '成员权限与审计已启用'
+        : rbacDisabled ? '当前使用本机访问方式，未启用成员登录'
+          : rbacLoaded.value ? '权限配置未就绪' : '正在读取权限配置',
+      state: rbacReady ? '正常' : rbacDisabled ? '未启用' : rbacLoaded.value ? '需检查' : '读取中',
+      tone: rbacReady ? 'good' : rbacLoaded.value && !rbacDisabled ? 'warning' : 'neutral'
+    }
   ]
 })
 
 function pretty(value) {
   return JSON.stringify(value || {}, null, 2)
+}
+
+function friendlyProblem(value) {
+  return String(value || '').replace(/user_agent/gi, '浏览器标识')
+}
+
+function actorLabel(value) {
+  const user = String(value || '').trim()
+  if (!user || ['local', 'local-admin', 'system'].includes(user)) return '本机管理员'
+  return user
 }
 
 async function load() {
@@ -88,6 +127,7 @@ async function load() {
     if (results[2].status === 'fulfilled') fpData.value = results[2].value.data || {}
     if (results[3].status === 'fulfilled') rbacData.value = results[3].value.data || {}
     if (results[4].status === 'fulfilled') audits.value = results[4].value.data || []
+    rbacLoaded.value = true
   } finally {
     loading.value = false
   }

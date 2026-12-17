@@ -16,17 +16,17 @@
       type="warning"
       :closable="false"
       show-icon
-      title="实名登录尚未启用"
-      description="可先创建成员；部署时设置 YUNCE_PERSONAL_AUTH=1 并重启 Web 服务后，成员才能使用个人密码登录。"
+      title="成员登录尚未启用"
+      description="可以先创建成员并分配权限；启用成员登录后，大家才能使用个人密码进入工作台。请让部署人员开启个人登录配置（YUNCE_PERSONAL_AUTH=1）。"
     />
 
     <div class="summary-grid">
       <article><span>有效成员</span><strong>{{ authConfig.activeUsers || 0 }}</strong></article>
       <article><span>有效管理员</span><strong>{{ authConfig.activeAdmins || 0 }}</strong></article>
       <article><span>在线会话</span><strong>{{ authConfig.liveSessions || 0 }}</strong></article>
-      <article><span>会话有效期</span><strong>{{ authConfig.sessionTtlHours || 12 }}h</strong></article>
+      <article><span>会话有效期</span><strong>{{ authConfig.sessionTtlHours || 12 }} 小时</strong></article>
       <article><span>双因素用户</span><strong>{{ authConfig.mfaEnabledUsers || 0 }}</strong></article>
-      <article><span>MFA 管理员</span><strong>{{ authConfig.mfaEnabledAdmins || 0 }}</strong></article>
+      <article><span>启用双因素的管理员</span><strong>{{ authConfig.mfaEnabledAdmins || 0 }}</strong></article>
       <article><span>锁定账号</span><strong>{{ authConfig.lockedAccounts || 0 }}</strong></article>
     </div>
 
@@ -144,7 +144,7 @@ const form = ref({
   mustChangePassword: true
 })
 
-const roleLabels = { cutter: '剪辑', reviewer: '审核', operator: '运营', admin: '管理员', viewer: '只读' }
+const roleLabels = { local: '本机管理员', cutter: '剪辑', reviewer: '审核', operator: '运营', admin: '管理员', viewer: '只读' }
 const roleTypes = { cutter: 'warning', reviewer: 'success', operator: 'primary', admin: 'danger', viewer: 'info' }
 const roleType = role => roleTypes[role] || 'info'
 
