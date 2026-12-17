@@ -47,7 +47,7 @@ const router = useRouter()
 const userStore = useUserStore()
 const itemDefinitions = [
   { value: 'accounts', label: '账号', icon: User, permissions: ['account.manage'] },
-  { value: 'douyin-official', label: '抖音官方 API', icon: Connection, permissions: ['account.manage'] },
+  { value: 'douyin-official', label: '抖音官方接口', icon: Connection, permissions: ['account.manage'] },
   { value: 'team', label: '团队', icon: UserFilled, permissions: ['team.manage'] },
   { value: 'security', label: '安全', icon: Lock, permissions: [] },
   { value: 'materials', label: '素材', icon: Picture, permissions: ['material.write'] },

@@ -220,7 +220,7 @@ def _configure(body: dict[str, Any]) -> dict[str, Any]:
         current.get("clientSecret") or ""
     )
     if not client_secret:
-        raise ServiceError("首次配置必须填写 client_secret")
+        raise ServiceError("首次配置必须填写应用密钥")
     redirect_uri = _text(body.get("redirectUri"), "redirect_uri", limit=500)
     if urlsplit(redirect_uri).scheme not in {"http", "https"}:
         raise ServiceError("redirect_uri 必须是 http 或 https 地址")
@@ -256,7 +256,7 @@ def _exchange_code(body: dict[str, Any]) -> dict[str, Any]:
     code = _text(body.get("code"), "code", limit=2048)
     secret = str(_openapi_config().get("clientSecret") or "")
     if not secret:
-        raise ServiceError("client_secret 未配置，请先保存应用配置")
+        raise ServiceError("应用密钥未配置，请先保存应用配置")
     output = _run_cli(["auth", "code", "--code", code], client_secret=secret)
     payload = _extract_json(output)
     result = _public_status()

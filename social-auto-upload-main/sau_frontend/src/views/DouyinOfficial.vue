@@ -3,11 +3,11 @@
     <header class="official-heading">
       <div>
         <span class="eyebrow">官方开放平台</span>
-        <h2>抖音官方 API</h2>
-        <p>官方 CLI 运行在项目后端，由服务器保存应用密钥和授权 token；网页端不会拿到 client_secret 或 access_token。</p>
+        <h2>抖音官方接口</h2>
+        <p>抖音官方授权服务运行在服务器端，应用密钥和授权令牌由服务器保存；网页端不会显示密钥全文。</p>
       </div>
       <el-tag :type="status.available ? 'success' : 'info'" effect="plain">
-        {{ status.available ? `CLI ${status.cliVersion || ''}` : 'CLI 未连接' }}
+        {{ status.available ? `官方服务 ${status.cliVersion || ''}` : '官方服务未连接' }}
       </el-tag>
     </header>
 
@@ -15,15 +15,15 @@
       <div class="status-item">
         <span>应用配置</span>
         <strong>{{ status.clientKeyPreview || '未配置' }}</strong>
-        <small>{{ status.hasClientSecret ? 'client_secret 已保存在服务端' : '尚未保存 client_secret' }}</small>
+        <small>{{ status.hasClientSecret ? '应用密钥已保存在服务端' : '尚未保存应用密钥' }}</small>
       </div>
       <div class="status-item">
         <span>用户授权</span>
         <strong>{{ status.authorized ? '已授权' : '未授权' }}</strong>
-        <small>{{ status.openId ? `open_id ${shortId(status.openId)}` : '完成 OAuth 后可用于官方接口' }}</small>
+        <small>{{ status.openId ? `官方用户 ${shortId(status.openId)}` : '完成官方授权后即可调用接口' }}</small>
       </div>
       <div class="status-item">
-        <span>OpenAPI 连通</span>
+        <span>官方接口连通</span>
         <strong>{{ status.connected ? '可访问' : '待检查' }}</strong>
         <small>{{ status.error || (status.connected ? '官方用户信息读取正常' : '授权后可发起真实连通检查') }}</small>
       </div>
@@ -34,8 +34,8 @@
       type="info"
       :closable="false"
       show-icon
-      title="抖音官方 CLI 服务尚未启动"
-      :description="status.message || '请使用项目 Docker 编排启动 douyin-cli 服务，或在环境中配置 DOUYIN_CLI_BASE_URL。'"
+      title="抖音官方授权服务尚未连接"
+      :description="status.message || '请在部署环境中启动抖音官方授权服务，并确认服务地址配置正确。'"
     />
 
     <el-alert v-if="error" type="error" :closable="false" :title="error" show-icon />
@@ -52,10 +52,10 @@
           </div>
         </template>
         <el-form label-position="top" class="official-form">
-          <el-form-item label="Client Key">
-            <el-input v-model="configureForm.clientKey" :placeholder="status.clientKeyPreview || '填写开放平台 client_key'" autocomplete="off" />
+          <el-form-item label="应用 Key（Client Key）">
+            <el-input v-model="configureForm.clientKey" :placeholder="status.clientKeyPreview || '填写开放平台应用 Key'" autocomplete="off" />
           </el-form-item>
-          <el-form-item label="Client Secret">
+          <el-form-item label="应用密钥（Client Secret）">
             <el-input
               v-model="configureForm.clientSecret"
               type="password"
@@ -68,7 +68,7 @@
             <el-input v-model="configureForm.redirectUri" placeholder="https://你的域名/oauth/callback" />
           </el-form-item>
           <el-form-item label="授权范围">
-            <el-select v-model="configureForm.scopes" multiple allow-create filterable default-first-option placeholder="选择或输入 scope">
+            <el-select v-model="configureForm.scopes" multiple allow-create filterable default-first-option placeholder="选择或输入授权范围">
               <el-option label="user_info" value="user_info" />
               <el-option label="item.comment" value="item.comment" />
               <el-option label="enterprise.im" value="enterprise.im" />
@@ -80,8 +80,8 @@
         <div v-if="authUrl" class="auth-link">
           <div class="card-heading">
             <div>
-              <strong>2. 完成抖音 OAuth 授权</strong>
-              <span>在浏览器打开链接，授权后把回调里的 code 填到下面。</span>
+              <strong>2. 完成抖音官方授权</strong>
+              <span>在浏览器打开链接，授权后把回调中的授权码（code）填到下面。</span>
             </div>
             <div class="inline-actions">
               <el-button size="small" @click="copyAuthUrl">复制链接</el-button>
@@ -101,21 +101,21 @@
           <div class="card-heading">
             <div>
               <strong>授权维护</strong>
-              <span>刷新 token、检查授权身份，或清除本项目的官方授权。</span>
+              <span>刷新授权令牌、检查授权身份，或清除本项目的官方授权。</span>
             </div>
           </div>
         </template>
         <div class="scope-list">
           <el-tag v-for="scope in status.scopes" :key="scope" effect="plain">{{ scope }}</el-tag>
-          <span v-if="!status.scopes?.length" class="muted">尚未配置 scope</span>
+          <span v-if="!status.scopes?.length" class="muted">尚未配置授权范围</span>
         </div>
         <dl class="maintenance-list">
-          <div><dt>open_id</dt><dd>{{ status.openId || '未授权' }}</dd></div>
+          <div><dt>官方用户标识</dt><dd>{{ status.openId || '未授权' }}</dd></div>
           <div><dt>回调地址</dt><dd>{{ status.redirectUri || '未配置' }}</dd></div>
-          <div><dt>token 有效期</dt><dd>{{ status.expiresIn ? `${status.expiresIn} 秒` : '以官方返回为准' }}</dd></div>
+          <div><dt>授权令牌有效期</dt><dd>{{ status.expiresIn ? `${status.expiresIn} 秒` : '以官方返回为准' }}</dd></div>
         </dl>
         <div class="action-row">
-          <el-button :disabled="!status.authorized" :loading="loading.refresh" @click="refreshAuthorization">刷新 token</el-button>
+          <el-button :disabled="!status.authorized" :loading="loading.refresh" @click="refreshAuthorization">刷新授权令牌</el-button>
           <el-button type="danger" plain :disabled="!status.authorized" :loading="loading.logout" @click="logoutAuthorization">清除授权</el-button>
         </div>
         <div v-if="probeUserinfo" class="result-card">
@@ -129,14 +129,14 @@
       <template #header>
         <div class="card-heading">
           <div>
-            <strong>官方 API 操作</strong>
-            <span>这些调用直接使用官方 OpenAPI；发布仍走现有创作者后台流程。</span>
+            <strong>官方接口调试</strong>
+            <span>这些调用直接使用抖音官方接口；发布仍走现有创作者后台流程。</span>
           </div>
         </div>
       </template>
       <el-tabs v-model="activeOperation">
         <el-tab-pane label="用户信息" name="userinfo">
-          <p class="muted">读取当前 OAuth 用户资料。</p>
+          <p class="muted">读取当前授权用户的资料。</p>
           <el-button type="primary" :disabled="!status.authorized" :loading="loading.userinfo" @click="loadUserinfo">读取官方用户信息</el-button>
         </el-tab-pane>
 
@@ -194,7 +194,7 @@
               <el-form-item label="查询参数 JSON"><el-input v-model="requestForm.params" type="textarea" :rows="4" placeholder='{"open_id":"..."}' /></el-form-item>
               <el-form-item label="请求体 JSON"><el-input v-model="requestForm.json" type="textarea" :rows="4" placeholder='{"key":"value"}' /></el-form-item>
             </div>
-            <el-button type="primary" :disabled="!status.authorized || !requestForm.path.trim()" :loading="loading.request" @click="sendGenericRequest">调用官方 API</el-button>
+            <el-button type="primary" :disabled="!status.authorized || !requestForm.path.trim()" :loading="loading.request" @click="sendGenericRequest">调用官方接口</el-button>
           </el-form>
         </el-tab-pane>
       </el-tabs>
@@ -326,7 +326,7 @@ async function loadStatus(withProbe = false) {
   applyStatus(data)
   if (withProbe) {
     probeUserinfo.value = data.userinfo || null
-    if (data.available) ElMessage.success(data.connected ? '官方 OpenAPI 可访问' : '已读取授权状态')
+    if (data.available) ElMessage.success(data.connected ? '抖音官方接口可访问' : '已读取授权状态')
   }
 }
 
@@ -353,13 +353,13 @@ async function completeAuthorization() {
 }
 
 async function refreshAuthorization() {
-  const data = await runAction('refresh', () => douyinOfficialApi.refresh(), '官方 token 已刷新')
+  const data = await runAction('refresh', () => douyinOfficialApi.refresh(), '授权令牌已刷新')
   if (data) applyStatus(data)
 }
 
 async function logoutAuthorization() {
   try {
-    await ElMessageBox.confirm('清除后将无法调用官方 OpenAPI，需要重新 OAuth 授权。', '清除抖音官方授权', { type: 'warning' })
+    await ElMessageBox.confirm('清除后将无法调用官方接口，需要重新授权。', '清除抖音官方授权', { type: 'warning' })
   } catch {
     return
   }
