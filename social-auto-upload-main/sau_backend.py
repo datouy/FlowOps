@@ -1024,6 +1024,8 @@ def _account_error_kind(item: dict) -> str:
     cookie = item.get("cookie") or {}
     if not cookie.get("exists"):
         return "cookie_missing"
+    if cookie.get("readable") is False:
+        return "credential_undecryptable"
     name = str(cookie.get("name") or "")
     if name:
         try:
@@ -1112,6 +1114,8 @@ def _public_account_view(item: dict) -> dict:
         "cookie": {
             "name": cookie.get("name"),
             "exists": bool(cookie.get("exists")),
+            "readable": bool(cookie.get("readable", True)),
+            "error": cookie.get("error") or "",
             "sessionGroup": cookie.get("sessionGroup"),
         },
         "capabilities": item.get("capabilities"),

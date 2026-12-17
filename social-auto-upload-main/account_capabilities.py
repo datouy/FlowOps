@@ -81,12 +81,16 @@ def build_account_capabilities(
     等于这个账号的权限，平台会因为实名/开通/降权把门关掉。
     """
     platform_type = int((account.get("platform") or {}).get("type") or 0)
-    cookie_exists = bool((account.get("cookie") or {}).get("exists"))
+    cookie = account.get("cookie") or {}
+    cookie_exists = bool(cookie.get("exists"))
+    cookie_readable = bool(cookie.get("readable", True))
     status = int(account.get("status") or 0)
     fail_reason = str(account.get("failReason") or "")
-    login_ready = cookie_exists and status == 1
+    login_ready = cookie_exists and cookie_readable and status == 1
     if not cookie_exists:
         login_reason = "登录凭据文件不存在，请重新登录"
+    elif not cookie_readable:
+        login_reason = str(cookie.get("error") or "登录凭据无法读取，请重新登录")
     elif status != 1:
         login_reason = fail_reason or "发布登录会话未通过健康检查"
     else:

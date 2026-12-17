@@ -361,7 +361,11 @@ def _normalize_identity(value: str | None) -> str:
 
 def file_identity(path: str | Path, platform_type: int | str | None) -> tuple[str, str]:
     """按 Cookie 文件推导身份，失败只返回空（不抛异常）。"""
-    state = read_storage_state(path)
+    try:
+        state = read_storage_state(path)
+    except Exception as exc:
+        logger.warning("读取凭据身份失败 {}: {}", Path(path).name, exc)
+        return "", ""
     if not state:
         return "", ""
     return extract_identity(state, platform_type)
@@ -478,6 +482,8 @@ class AccountStore:
         size = 0
         mtime = ""
         session_group = ""
+        credential_readable = True
+        credential_error = ""
         if cookie_path and cookie_path.is_file():
             try:
                 stat = cookie_path.stat()
@@ -487,7 +493,18 @@ class AccountStore:
                 size = 0
             # 会话指纹：同一次扫码保存出来的多个频道共享同一个 sessionid。
             # 前端用它判断"这两个号是一起登录的"——它们会一起失效，也一起修好。
-            state = read_storage_state(cookie_path)
+            try:
+                state = read_storage_state(cookie_path)
+            except Exception as exc:
+                # 单个凭据损坏（常见原因：密文被截断、主密钥更换）不能拖垮
+                # 整个账号列表。保留账号记录，并把问题收敛成可恢复的单号异常。
+                credential_readable = False
+                credential_error = "登录凭据无法读取，请重新登录该账号"
+                logger.warning(
+                    "读取账号 {} 凭据失败 {}: {}",
+                    data.get("id"), cookie_path.name, exc,
+                )
+                state = None
             if state:
                 for cookie in state.get("cookies") or []:
                     if (
@@ -500,6 +517,12 @@ class AccountStore:
                         ).hexdigest()[:8]
                         break
         status = int(data.get("status") if data.get("status") is not None else STATUS_EXPIRED)
+        status_text = STATUS_TEXT.get(status, "未知")
+        fail_reason = str(data.get("fail_reason") or "")
+        if not credential_readable:
+            status = STATUS_EXPIRED
+            status_text = "凭据异常"
+            fail_reason = credential_error
         identity = str(data.get("platform_user_id") or "")
         from account_safety import automation_state
 
@@ -510,8 +533,8 @@ class AccountStore:
             "nickname": str(data.get("nickname") or ""),
             "avatar": str(data.get("avatar") or ""),
             "status": status,
-            "statusText": STATUS_TEXT.get(status, "未知"),
-            "failReason": str(data.get("fail_reason") or ""),
+            "statusText": status_text,
+            "failReason": fail_reason,
             "lastCheckAt": str(data.get("last_check_at") or ""),
             "failStreak": int(data.get("fail_streak") or 0),
             "identity": {
@@ -524,6 +547,8 @@ class AccountStore:
                 "name": cookie_name,
                 "size": size,
                 "exists": bool(cookie_path and cookie_path.is_file()),
+                "readable": credential_readable,
+                "error": credential_error,
                 "updatedAt": mtime,
                 "sessionGroup": session_group,
             },
