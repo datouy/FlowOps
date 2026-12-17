@@ -237,46 +237,111 @@ def _rows_between(start_date: str, end_date: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _latest_rows_before(before_date: str) -> list[dict[str, Any]]:
+    """每个账号在指定日期之前的最后一份快照，用作窗口第一天的增量基线。"""
+    try:
+        with get_conn() as c:
+            ensure_schema(c)
+            rows = [dict(r) for r in c.execute(
+                "SELECT d.* FROM daily_metrics d "
+                "JOIN ("
+                "  SELECT platform, account, MAX(stat_date) AS stat_date "
+                "  FROM daily_metrics WHERE stat_date<? "
+                "  GROUP BY platform, account"
+                ") latest ON latest.platform=d.platform "
+                "AND latest.account=d.account AND latest.stat_date=d.stat_date "
+                "ORDER BY d.platform, d.account",
+                (before_date,),
+            ).fetchall()]
+    except Exception as exc:
+        logger.warning("读取每日指标基线失败: {}", exc)
+        return []
+    try:
+        import stats_reflow
+
+        accounts = stats_reflow._account_rows()
+        if accounts:
+            rows = stats_reflow.filter_current_account_rows(rows, accounts)
+    except Exception:
+        pass
+    return rows
+
+
 def series(days: int = 30) -> dict[str, Any]:
-    """每日时序：每天一行的累计值 + 相对前一天的增量。
+    """每日时序：每天一行的累计值 + 相对各账号上一份快照的增量。
 
     返回 ``{"days", "series": [...]}``，每行含：
 
     * 累计值（``plays`` 等）——截至当天的终身累计；
-    * 增量值（``playsDelta`` 等）——相比前一天的增量。
+    * 增量值（``playsDelta`` 等）——相比各账号上一份快照的增量。
+
+    窗口开始前的最后一份快照也会参与计算，否则窗口第一天的累计值会被
+    误当成当天新增。没有历史基线的新账号首日增量记为 0，并用
+    ``hasDeltaBaseline=False`` 明确标出，不能把 0 当成真实增长。
     """
     days = max(1, min(int(days or 30), 365))
     end = datetime.now()
     start = end - timedelta(days=days - 1)
-    rows = _rows_between(start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
+    start_date = start.strftime("%Y-%m-%d")
+    end_date = end.strftime("%Y-%m-%d")
+    rows = _rows_between(start_date, end_date)
+    baseline_rows = _latest_rows_before(start_date)
 
-    by_day: dict[str, dict[str, int]] = {}
+    def account_key(row: dict[str, Any]) -> tuple[int, str]:
+        return int(row.get("platform") or 0), str(row.get("account") or "")
+
+    # 不能只和“昨天汇总值”比较：某个账号昨天没回流、今天回来了，会把
+    # 多天累计全部算到今天。按账号保存上一次所见快照才不会虚增。
+    previous: dict[tuple[int, str], dict[str, int]] = {
+        account_key(row): {metric: int(row.get(metric) or 0) for metric in METRICS}
+        for row in baseline_rows
+    }
+    by_day: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         day = str(row.get("stat_date") or "")
-        bucket = by_day.setdefault(day, {metric: 0 for metric in METRICS})
-        bucket["contents"] = bucket.get("contents", 0) + int(row.get("contents") or 0)
-        for metric in METRICS:
-            bucket[metric] += int(row.get(metric) or 0)
+        by_day.setdefault(day, []).append(row)
 
     # 补齐没有快照的日子（那天没回流，或平台没数据）。
     result = []
-    previous: dict[str, int] | None = None
     for offset in range(days):
         day = (start + timedelta(days=offset)).strftime("%Y-%m-%d")
-        bucket = by_day.get(day)
-        if bucket is None:
+        day_rows = by_day.get(day)
+        if not day_rows:
             result.append({
                 "date": day, "contents": 0, "hasSnapshot": False,
+                "hasDeltaBaseline": False,
                 **{metric: 0 for metric in METRICS},
                 **{f"{metric}Delta": 0 for metric in METRICS},
             })
             continue
-        row: dict[str, Any] = {"date": day, "hasSnapshot": True, **bucket}
+
+        bucket: dict[str, int] = {metric: 0 for metric in METRICS}
+        bucket["contents"] = 0
+        delta = {metric: 0 for metric in METRICS}
         for metric in METRICS:
-            base = int(previous.get(metric) or 0) if previous else 0
-            row[f"{metric}Delta"] = max(0, int(bucket.get(metric) or 0) - base)
+            bucket[metric] = sum(int(item.get(metric) or 0) for item in day_rows)
+        bucket["contents"] = sum(int(item.get("contents") or 0) for item in day_rows)
+
+        has_delta_baseline = True
+        for item in day_rows:
+            key = account_key(item)
+            prior = previous.get(key)
+            current_values = {metric: int(item.get(metric) or 0) for metric in METRICS}
+            if prior is not None:
+                for metric in METRICS:
+                    delta[metric] += max(0, current_values[metric] - prior[metric])
+            else:
+                has_delta_baseline = False
+            previous[key] = current_values
+
+        row: dict[str, Any] = {
+            "date": day,
+            "hasSnapshot": True,
+            "hasDeltaBaseline": has_delta_baseline,
+            **bucket,
+            **{f"{metric}Delta": delta[metric] for metric in METRICS},
+        }
         result.append(row)
-        previous = bucket
 
     return {"days": days, "series": result}
 
