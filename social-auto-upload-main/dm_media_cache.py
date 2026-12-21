@@ -191,14 +191,24 @@ def attach_message_media(
                 item["media_path"] = cached[0].relative_to(root).as_posix()
                 skipped["媒体复用缓存"] = skipped.get("媒体复用缓存", 0) + 1
                 continue
-        if media_type in skipped_types:
+        # A video message can be skipped as an original file while still
+        # carrying a useful poster image.  ``skip_media_types=('video',)`` is
+        # specifically meant to avoid downloading large originals, not to
+        # discard the only preview the user can see.  Let cover-only items
+        # fall through to the thumbnail branch below.
+        has_video_cover = (
+            media_type == "video"
+            and bool(thumb_url)
+            and not item.get("media_thumb_path")
+        )
+        if media_type in skipped_types and not has_video_cover:
             skipped["媒体跳过(类型)"] = skipped.get("媒体跳过(类型)", 0) + 1
             continue
         if not allow_download:
             skipped["媒体跳过(未下载)"] = skipped.get("媒体跳过(未下载)", 0) + 1
             continue
         saved = False
-        if url:
+        if url and media_type not in skipped_types:
             try:
                 target, _content_type = download_media(
                     url, target_dir, stem, referer=referer,

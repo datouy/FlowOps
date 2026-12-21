@@ -93,6 +93,12 @@ COMMENT_ITEMS_DDL = """CREATE TABLE IF NOT EXISTS comment_items (
     replied_at TEXT DEFAULT '',
     reply_text TEXT DEFAULT '',
     deleted_at TEXT DEFAULT '',
+    intent_level TEXT DEFAULT 'low',
+    risk_level TEXT DEFAULT 'normal',
+    processing_status TEXT DEFAULT 'pending',
+    classification_reason TEXT DEFAULT '',
+    converted_contact_id INTEGER DEFAULT 0,
+    conversion_note TEXT DEFAULT '',
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(platform, account, comment_id))"""
 
@@ -168,6 +174,34 @@ def ensure_core_schema(conn: sqlite3.Connection) -> list[str]:
     conn.execute(MESSAGES_DDL)
     conn.execute(MESSAGE_TEMPLATES_DDL)
     conn.execute(COMMENT_ITEMS_DDL)
+    # ``comment_items`` was originally created with only the platform/action
+    # columns.  P0 collaboration later added triage fields in a separate
+    # migration.  CREATE TABLE IF NOT EXISTS does not update existing tables,
+    # and installs where p0_workspace.ensure_schema() had not run yet returned
+    # HTTP 500 from the comment list.  Keep these additive migrations beside
+    # the table definition so every caller gets the same schema.
+    for name, ddl in (
+        ("account_id", "INTEGER"),
+        ("source_id", "TEXT DEFAULT ''"),
+        ("source_title", "TEXT DEFAULT ''"),
+        ("author", "TEXT DEFAULT ''"),
+        ("content", "TEXT DEFAULT ''"),
+        ("created_at", "TEXT DEFAULT ''"),
+        ("like_count", "INTEGER DEFAULT 0"),
+        ("reply_count", "INTEGER DEFAULT 0"),
+        ("liked", "INTEGER DEFAULT 0"),
+        ("pinned", "INTEGER DEFAULT 0"),
+        ("replied_at", "TEXT DEFAULT ''"),
+        ("reply_text", "TEXT DEFAULT ''"),
+        ("deleted_at", "TEXT DEFAULT ''"),
+        ("intent_level", "TEXT DEFAULT 'low'"),
+        ("risk_level", "TEXT DEFAULT 'normal'"),
+        ("processing_status", "TEXT DEFAULT 'pending'"),
+        ("classification_reason", "TEXT DEFAULT ''"),
+        ("converted_contact_id", "INTEGER DEFAULT 0"),
+        ("conversion_note", "TEXT DEFAULT ''"),
+    ):
+        ensure_column(conn, "comment_items", name, ddl)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_comment_items_account "
         "ON comment_items(platform, account)"

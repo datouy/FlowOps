@@ -180,7 +180,9 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
         "/api/v2/auth/logout", "/api/v2/auth/password",
         "/api/v2/auth/mfa/setup", "/api/v2/auth/mfa/confirm",
         "/api/v2/auth/mfa/disable",
+        "/api/v2/auth/unlock", "/api/v2/auth/refresh",
     ), ()),
+    (frozenset({"GET"}), ("/api/v2/platforms",), ()),
     (frozenset({"GET"}), ("/api/v2/auth/status",), (runtime_config.PERM_TEAM_MANAGE,)),
 
     # 实名用户管理仅管理员。
@@ -232,6 +234,8 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
     # 内容读取。reviewer 只能看到被审核任务引用的内容，由业务函数再过滤。
     (frozenset({"GET"}), (
         "/api/v2/contents", "/api/v2/posts", "/ai/status",
+        "/api/v2/knowledge", "/api/v2/topics", "/api/v2/campaigns",
+        "/api/v2/insights/recommendations",
     ), _CONTENT_READERS),
     # 平台话题联想和 AI 内容包状态属于内容生产/发布工具，审核角色只读审核。
     (frozenset({"GET"}), (
@@ -253,6 +257,7 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
     # 内容编辑、AI 写作和平台文案辅助。
     (frozenset({"POST", "PUT", "PATCH", "DELETE"}), (
         "/api/v2/contents", "/api/v2/posts", "/api/v2/ai", "/ai/",
+        "/api/v2/knowledge", "/api/v2/topics",
     ), (runtime_config.PERM_CONTENT_EDIT,)),
     (frozenset({"POST", "PUT", "PATCH", "DELETE"}), (
         "/compliance", "/douyin/topic-suggest",
@@ -269,6 +274,7 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
         "/schedule", "/api/v2/schedule", "/local/publish", "/stats",
         "/api/v2/stats", "/api/v2/jobs", "/jobs", "/publish-records",
         "/api/v2/dashboard", "/api/v2/roi", "/api/v2/publish",
+        "/api/v2/campaigns",
         "/report/weekly",
     ), (runtime_config.PERM_PUBLISH_EXECUTE,)),
 
