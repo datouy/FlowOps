@@ -193,8 +193,8 @@ def test_publish_status_batch_times_out_when_page_query_never_returns(
         {1: {"type": 3, "title": "测试视频"}},
     )[0]
 
-    assert result["state"] == "unknown"
     assert result["verification"] == "query-error"
+    assert "state" not in result
     assert "超时" in result["error"]
 
 

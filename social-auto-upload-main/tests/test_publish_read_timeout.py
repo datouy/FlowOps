@@ -477,8 +477,8 @@ def test_publish_status_batch_times_out_and_releases_the_session(tmp_path, monke
     )[0]
     elapsed = time.monotonic() - started
 
-    assert result["state"] == "unknown"
     assert result["verification"] == "query-error"
+    assert "state" not in result
     assert "超时" in result["error"]
     assert elapsed < 10, f"批量回查用了 {elapsed:.1f} 秒才返回"
     # 超时后必须强杀浏览器：卡住的线程走不到 finally，Profile 锁不会释放。

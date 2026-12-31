@@ -162,7 +162,8 @@ def _title_key(text: str) -> str:
     return re.sub(r"[\s\-_·,，。.、:：;；!！?？|/\\()（）\[\]【】\"'“”‘’]+", "", str(text or "")).lower()
 
 
-def match_tencent_post(payloads: list, title: str) -> dict | None:
+def match_tencent_post(payloads: list, title: str, not_before=None) -> dict | None:
+    from utils.publish_window import candidate_in_window
     wanted = _title_key(title)
     if not wanted:
         return None
@@ -172,6 +173,8 @@ def match_tencent_post(payloads: list, title: str) -> dict | None:
     exact = []
     partial = []
     for item in candidates:
+        if not candidate_in_window(item, not_before):
+            continue
         normalized = _title_key(item.get("title") or "")
         if not normalized:
             continue

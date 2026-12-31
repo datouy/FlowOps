@@ -135,12 +135,15 @@ def douyin_post_state(candidate: dict) -> str:
     return "unknown"
 
 
-def match_douyin_post(payloads: list, title: str) -> dict | None:
+def match_douyin_post(payloads: list, title: str, not_before=None) -> dict | None:
+    from utils.publish_window import candidate_in_window
     wanted = _normalized_title(title)
     if not wanted:
         return None
     for payload in payloads:
         for candidate in extract_douyin_posts(payload):
+            if not candidate_in_window(candidate, not_before):
+                continue
             candidate_title = _normalized_title(candidate.get("title"))
             if candidate_title != wanted and wanted not in candidate_title:
                 continue
@@ -184,6 +187,7 @@ async def query_published_video_in_page(
     title: str,
     post_id: str = '',
     deadline: 'browser_timeout.Deadline | None' = None,
+    not_before=None,
 ) -> dict:
     """Read the current creator work status from an already-open page.
 
@@ -242,8 +246,8 @@ async def query_published_video_in_page(
                 if matched:
                     matched = {**matched, 'state': douyin_post_state(matched)}
                     break
-        if matched is None:
-            matched = match_douyin_post(payloads, title)
+        if matched is None and not wanted_id:
+            matched = match_douyin_post(payloads, title, not_before=not_before)
         if matched is None:
             return {
                 'verified': False, 'found': False, 'state': 'notfound',
@@ -272,6 +276,7 @@ async def query_published_video(
     title: str,
     post_id: str = '',
     on_context: Any = None,
+    not_before=None,
 ) -> dict:
     """Read the current creator work status without submitting again.
 
@@ -298,7 +303,9 @@ async def query_published_video(
         try:
             context = await set_init_script(context)
             page = await context.new_page()
-            return await query_published_video_in_page(page, title, post_id)
+            return await query_published_video_in_page(
+                page, title, post_id, not_before=not_before,
+            )
         finally:
             # 关闭浏览器也要有界：浏览器进程僵死时 close() 可能永远不返回，
             # 清理动作不能变成第二个卡点。
@@ -2009,7 +2016,7 @@ class DouYinVideo(DouYinBaseUploader):
                 if matched:
                     matched = {**matched, "state": douyin_post_state(matched)}
                     break
-        if matched is None:
+        if matched is None and not post_id:
             matched = match_douyin_post(payloads, title)
         if matched:
             state = matched.get("state") or "unknown"

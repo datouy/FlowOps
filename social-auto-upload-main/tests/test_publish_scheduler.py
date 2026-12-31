@@ -562,8 +562,8 @@ def test_resolve_uncertain_item_confirm_missing_requeues(env, monkeypatch):
     assert pj.job_items(job_id)[0]["status"] == "success"
 
 
-def test_idempotency_precheck_skips_duplicate_publish(env, monkeypatch):
-    """远端已经有同名作品时不再发布一次（防重复发布）。"""
+def test_fresh_first_publish_never_prechecks_by_title(env, monkeypatch):
+    """全新首次提交即使平台有同名旧作品也必须真实上传，不能被预查冒充成功。"""
     pj, _base = env
     import myUtils.platform_registry as registry
 
@@ -578,16 +578,55 @@ def test_idempotency_precheck_skips_duplicate_publish(env, monkeypatch):
     def fake_query(_item, _job):
         return {
             "verified": True, "found": True, "state": "published",
-            "remote_status": "published", "post_id": "p-1",
+            "remote_status": "published", "post_id": "p-old",
+            "publish_time": 1700000000,
             "verification": "post-list-api",
         }
 
     monkeypatch.setattr("publish_status.query_publish_status", fake_query, raising=True)
 
-    job_id = _create_job(pj, ["v1.mp4"], [COOKIE_A])
+    job_id = _create_job(pj, ["new_video.mp4"], [COOKIE_A])
     pj._run_job(job_id)
 
-    assert calls == [], "远端已有作品时不应再次提交"
+    assert len(calls) == 1, "全新首次提交必须真实调用上传器"
     item = pj.job_items(job_id)[0]
     assert item["status"] == "success"
-    assert "idempotency-precheck" in item["verification"]
+    assert item["remote_id"] == "p-1"
+
+
+def test_crash_recovery_precheck_skips_only_recent_matching_work(env, monkeypatch):
+    """只有崩溃恢复项（precheck_allowed=1）且作品在提交时间窗内才允许幂等跳过。"""
+    pj, _base = env
+    from datetime import datetime
+    job_id = _create_job(pj, ["v1.mp4"], [COOKIE_A])
+    with pj.get_conn() as c:
+        job_row = dict(c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+    pj._expand_publish_items(job_row)
+
+    monkeypatch.setattr(
+        "publish_status.query_publish_status",
+        lambda *_a, **_k: {
+            "verified": True, "found": True, "state": "published",
+            "post_id": "p-old", "publish_time": 1700000000,
+        },
+    )
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with pj.get_conn() as c:
+        c.execute(
+            "UPDATE publish_items SET status='uncertain', precheck_allowed=1, "
+            "submitted_at=?, started_at=? WHERE job_id=?",
+            (now_str, now_str, job_id),
+        )
+    item = pj.job_items(job_id)[0]
+    assert pj._precheck_existing_post(item, {"type": 2, "title": "t"}) is None
+
+    now_ts = str(int(datetime.now().timestamp()))
+    monkeypatch.setattr(
+        "publish_status.query_publish_status",
+        lambda *_a, **_k: {
+            "verified": True, "found": True, "state": "published",
+            "post_id": "p-1", "publish_time": now_ts,
+            "verification": "post-list-api",
+        },
+    )
+    assert pj._precheck_existing_post(item, {"type": 2, "title": "t"}) is not None

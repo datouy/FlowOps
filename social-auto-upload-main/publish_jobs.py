@@ -194,10 +194,10 @@ def release_stale_leases() -> int:
             job_ids,
         )
         c.execute(
-            f"""UPDATE publish_items SET status='uncertain',
-                error=COALESCE(NULLIF(error,''),'执行器租约过期且已提交平台，状态未知，禁止自动重发'),
+            f"""UPDATE publish_items SET status='uncertain', precheck_allowed=1,
+                error=COALESCE(NULLIF(error,''),'执行器租约过期且已提交平台，进入远端核对队列，禁止自动重发'),
                 error_kind='unverified',publish_stage='push',stage_status='doing',
-                next_check_at=NULL
+                next_check_at=CURRENT_TIMESTAMP
                 WHERE job_id IN ({marks}) AND status='running'""",
             job_ids,
         )
@@ -515,6 +515,8 @@ def init_db():
             ('submitted_at', "DATETIME"),
             ('visibility', "TEXT DEFAULT 'public'"),
             ('content_type', "TEXT DEFAULT 'video'"),
+            ('precheck_allowed', 'INTEGER DEFAULT 0'),
+            ('last_check_error', "TEXT DEFAULT ''"),
         ))
         _ensure_columns(c, 'scheduled_items', (
             ('updated_at', "DATETIME"),
@@ -566,8 +568,10 @@ ITEM_UNCERTAIN = 'uncertain'
 ITEM_ACTIVE = (ITEM_PENDING, ITEM_FAILED)
 ITEM_TERMINAL = (
     ITEM_SUCCESS, ITEM_FAILED, ITEM_SKIPPED, ITEM_CANCELLED, ITEM_DRAFT,
-    ITEM_SUBMITTED,
+    ITEM_SUBMITTED, ITEM_UNCERTAIN,
 )
+# 可恢复跳过原因：预检失败（修正素材后可重试）、风控/速率降速结束。
+RETRYABLE_SKIPPED_KINDS = frozenset({'precheck_failed', 'risk_control', 'rate_limited', 'account_expired'})
 MAX_ITEM_ATTEMPTS = 2
 
 #: 任务事件保留天数。事件表是流水账，必须有清理策略，
@@ -951,8 +955,8 @@ def _update_item(item_id: int, **fields) -> None:
     columns = ', '.join(f"{key}=?" for key in fields)
     with get_conn() as c:
         c.execute(
-            f"UPDATE publish_items SET {columns} WHERE id=?",
-            (*fields.values(), int(item_id)),
+            f"UPDATE publish_items SET {columns} WHERE id=? AND status<>?",
+            (*fields.values(), int(item_id), ITEM_CANCELLED),
         )
 
 
@@ -1012,8 +1016,8 @@ def _throttle_account(cookie: str, reason: str) -> None:
 def _execute_item(item: dict, job, extra: dict) -> dict:
     """执行单条子任务：一次只发一个素材到一个账号。
 
-    发布前先做一次远端预查：如果平台上已经有同名作品（上次其实发成功了，
-    只是 FlowOps 没写完结果就崩了），直接补记成功，不再发一遍。
+    只有明确标记为崩溃恢复（precheck_allowed=1）的子任务才做远端预查，
+    且必须满足时间窗口约束；全新首次提交绝不预查跳过。
     """
     from myUtils.platform_registry import dispatch_publish
 
@@ -1022,8 +1026,9 @@ def _execute_item(item: dict, job, extra: dict) -> dict:
         loaded = json_loads(job['file_list'])
         files = loaded if loaded else [item['file']]
 
-    # 幂等预查：只在支持回查的平台上有意义。
-    precheck = _precheck_existing_post(item, job)
+    # 幂等预查：只允许崩溃恢复或显式标记的子任务进入。
+    current_item = get_job_item(int(item['job_id']), int(item['id'])) or item
+    precheck = _precheck_existing_post(current_item, job)
     if precheck is not None:
         return precheck
 
@@ -1092,12 +1097,41 @@ def _as_transient(exc: BaseException) -> Exception:
         return ResourceMissingError(message)
     return TransientError(message)
 
-def _precheck_existing_post(item: dict, job) -> dict | None:
-    """远端预查：平台上已经有这篇作品时，直接返回成功结果。
+PRECHECK_TIME_TOLERANCE_SECONDS = 120
 
-    返回 ``None`` 表示"没查到，可以正常发布"。这样进程重启后重跑一条
-    状态未知的子任务时，不会把已经发出去的作品再发一次。
+
+def _item_time_floor(item: dict) -> float | None:
+    """子任务允许匹配的远端作品最早创建时间（本地 epoch 秒）。"""
+    from utils.publish_window import parse_publish_timestamp
+    stamp = (
+        parse_publish_timestamp(item.get('submitted_at'))
+        or parse_publish_timestamp(item.get('started_at'))
+    )
+    if stamp is None:
+        return None
+    return stamp - PRECHECK_TIME_TOLERANCE_SECONDS
+
+
+def _precheck_eligible(item: dict) -> bool:
+    """只有进程启动恢复的崩溃项 / 显式标记幂等核对的子任务允许远端预查。"""
+    return bool(int(item.get('precheck_allowed') or 0))
+
+
+def _result_in_time_window(item: dict, result: dict) -> bool:
+    from utils.publish_window import candidate_in_window
+    floor = _item_time_floor(item)
+    if floor is None:
+        return False
+    return candidate_in_window(result, floor)
+
+
+def _precheck_existing_post(item: dict, job) -> dict | None:
+    """崩溃恢复的远端预查；全新首次提交永不进入。
+
+    返回 None 表示不能确认远端已存在本次作品（调用方继续正常发布）。
     """
+    if not _precheck_eligible(item):
+        return None
     platform_type = int(item.get('type') or job['type'])
     if not _platform_supports_verification(platform_type):
         return None
@@ -1106,25 +1140,31 @@ def _precheck_existing_post(item: dict, job) -> dict | None:
 
         result = query_publish_status(item, dict(job))
     except Exception as exc:
-        # 预查失败不能挡住正常发布：真正的发布流程还会再做一次回查。
-        logger.warning("发布前远端预查失败，按正常发布继续: {}", exc)
+        logger.warning('发布前远端预查失败，按正常发布继续: {}', exc)
         return None
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) or result.get('error'):
         return None
     if not result.get('verified'):
         return None
+    wanted_id = str(item.get('remote_id') or '').strip()
+    if wanted_id and str(result.get('post_id') or '') != wanted_id:
+        return None
+    if not _result_in_time_window(item, result):
+        logger.info(
+            '远端预查候选作品不在本任务时间窗口内，忽略旧作品 item={} publish_time={}',
+            item.get('id'), result.get('publish_time'),
+        )
+        return None
     state = str(result.get('state') or '').strip().lower()
-    if state not in _FINAL_PUBLISH_STATES:
-        # 平台上已经是进行中的状态（审核中/转码中）：同样不要再发一次。
-        return {
-            **result,
-            "verification": str(result.get("verification") or "") + "+idempotency-precheck",
-        }
+    allowed_states = _FINAL_PUBLISH_STATES | {
+        'review', 'transcoding', 'uploading', 'submitted', 'scheduled',
+    }
+    if state not in allowed_states:
+        return None
     return {
         **result,
-        "verification": str(result.get("verification") or "") + "+idempotency-precheck",
+        'verification': str(result.get('verification') or '') + '+idempotency-precheck',
     }
-
 
 def _tracking_delay_minutes(attempts: int, stage: str) -> int:
     base = 5 if stage in (STAGE_REVIEW, STAGE_TRANSCODING) else 2
@@ -1196,6 +1236,7 @@ def _record_publish_result(item: dict, result: dict | None) -> None:
         next_check_at=next_check,
         check_attempts=0,
         last_checked_at=_tracking_time(now),
+        last_check_error='',
         verification_started_at=_tracking_time(now)
         if item_status == ITEM_PROCESSING else item.get('verification_started_at'),
         finished_at=_tracking_time(now) if item_status in ITEM_TERMINAL else None,
@@ -1215,6 +1256,25 @@ def _record_tracking_result(item: dict, result: dict) -> None:
     now = datetime.now()
     attempts = int(item.get('check_attempts') or 0) + 1
     was_success = item.get('status') == ITEM_SUCCESS
+    # uncertain 默认只进入远端核对队列：只有核对到确定的本任务新作品才转成功，
+    # 查不到/审核中/非匹配项一律保持 uncertain，不自动改 success 也不自动重发。
+    if item.get('status') == ITEM_UNCERTAIN:
+        confirmed_now = bool(
+            stage == STAGE_SUCCESS and classified['verified'] and payload.get('found', True)
+        )
+        if not confirmed_now:
+            attempts = int(item.get('check_attempts') or 0) + 1
+            next_check = _tracking_time(now + timedelta(hours=1))
+            _update_item(
+                int(item['id']),
+                status=ITEM_UNCERTAIN,
+                error=str(item.get('error') or '已提交平台但状态未知，远端核对尚未确认到新作品')[:300],
+                error_kind=str(item.get('error_kind') or KIND_UNVERIFIED),
+                last_checked_at=_tracking_time(now),
+                check_attempts=attempts,
+                next_check_at=next_check,
+            )
+            return
     started = _parse_time(item.get('verification_started_at')) or now
     if was_success and not (stage == STAGE_SUCCESS and classified['verified']):
         # A confirmed post becoming unreadable is a new active observation.
@@ -1318,6 +1378,7 @@ def _record_tracking_result(item: dict, result: dict) -> None:
         next_check_at=next_check,
         check_attempts=attempts,
         last_checked_at=_tracking_time(now),
+        last_check_error='',
         verification_started_at=_tracking_time(started),
         finished_at=(
             item.get('finished_at') or _tracking_time(now)
@@ -1351,13 +1412,14 @@ def run_tracking_once(now: datetime | None = None) -> list[dict]:
     with get_conn() as c:
         rows = c.execute(
             "SELECT * FROM publish_items WHERE "
-            "(status IN (?,?) OR (status=? AND next_check_at IS NOT NULL)) "
+            "(status IN (?,?) OR (status=? AND next_check_at IS NOT NULL) "
+            "OR status=?) "
             "AND (next_check_at IS NULL OR next_check_at<=?) "
-            "ORDER BY CASE WHEN status IN (?,?) THEN 0 ELSE 1 END, "
+            "ORDER BY CASE WHEN status IN (?,?) THEN 0 WHEN status=? THEN 1 ELSE 2 END, "
             "datetime(next_check_at), id LIMIT 20",
             (
-                ITEM_PROCESSING, ITEM_UNCERTAIN, ITEM_SUCCESS,
-                _tracking_time(now), ITEM_PROCESSING, ITEM_UNCERTAIN,
+                ITEM_PROCESSING, ITEM_UNCERTAIN, ITEM_SUCCESS, ITEM_UNCERTAIN,
+                _tracking_time(now), ITEM_PROCESSING, ITEM_UNCERTAIN, ITEM_UNCERTAIN,
             ),
         ).fetchall()
     updated = []
@@ -1388,8 +1450,8 @@ def run_tracking_once(now: datetime | None = None) -> list[dict]:
         if not lock.acquire(blocking=False):
             continue
         try:
-            if result.get('error') and not result.get('state'):
-                message = str(result.get('error'))[:500] or result.get('error')
+            if result.get('error'):
+                message = str(result.get('error'))[:500] or str(result.get('error'))
                 kind = classify_publish_error(message)
                 attempts = int(item.get('check_attempts') or 0) + 1
                 job_events.record(
@@ -1401,51 +1463,20 @@ def run_tracking_once(now: datetime | None = None) -> list[dict]:
                 )
                 if kind == KIND_LOGIN_EXPIRED:
                     _mark_account_expired(str(item.get('cookie') or ''), message)
-                    if item.get('status') == ITEM_SUCCESS:
-                        _update_item(
-                            int(item['id']), error=f'作品状态复查失败：{message}',
-                            error_kind=kind,
-                            next_check_at=_tracking_time(now + timedelta(hours=6)),
-                            check_attempts=attempts,
-                            last_checked_at=_tracking_time(now),
-                        )
-                    else:
-                        _update_item(
-                            int(item['id']), status=ITEM_FAILED, error=message,
-                            error_kind=kind, publish_stage=STAGE_PUSH,
-                            stage_status=STAGE_FAIL, next_check_at=None,
-                            check_attempts=attempts,
-                            last_checked_at=_tracking_time(now),
-                            finished_at=_tracking_time(now),
-                        )
-                elif attempts >= 12:
-                    if item.get('status') == ITEM_SUCCESS:
-                        _update_item(
-                            int(item['id']),
-                            error=f'作品状态复查连续失败：{message}',
-                            error_kind=kind,
-                            next_check_at=_tracking_time(now + timedelta(hours=12)),
-                            check_attempts=attempts,
-                            last_checked_at=_tracking_time(now),
-                        )
-                    else:
-                        _update_item(
-                            int(item['id']), status=ITEM_FAILED,
-                            error=f'作品状态查询连续失败：{message}',
-                            error_kind=kind, publish_stage=STAGE_NOTFOUND,
-                            stage_status=STAGE_FAIL, next_check_at=None,
-                            check_attempts=attempts,
-                            last_checked_at=_tracking_time(now),
-                            finished_at=_tracking_time(now),
-                        )
-                else:
-                    _update_item(
-                        int(item['id']), error=f'状态查询失败，将重试：{message}',
-                        check_attempts=attempts, last_checked_at=_tracking_time(now),
-                        next_check_at=_tracking_time(
-                            now + timedelta(minutes=_tracking_delay_minutes(attempts, STAGE_PUSH))
-                        ),
-                    )
+                # 查询失败绝不改变业务状态：success 不降级、uncertain 不判失败、processing 不判 notfound。
+                delay_minutes = _tracking_delay_minutes(attempts, STAGE_PUSH)
+                if item.get('status') == ITEM_SUCCESS:
+                    delay_minutes = max(delay_minutes, 60)
+                next_check = _tracking_time(now + timedelta(minutes=delay_minutes))
+                fields = {
+                    'last_check_error': f'状态查询失败，将重试：{message}'[:300],
+                    'check_attempts': attempts,
+                    'last_checked_at': _tracking_time(now),
+                    'next_check_at': next_check,
+                }
+                if item.get('status') == ITEM_UNCERTAIN and not item.get('next_check_at'):
+                    fields['next_check_at'] = next_check
+                _update_item(int(item['id']), **fields)
             else:
                 _record_tracking_result(item, result)
             current = get_job_item(job_id, int(item['id']))
@@ -1544,7 +1575,7 @@ def cancel_job(job_id: int) -> dict:
         c.execute(
             "UPDATE jobs SET status='cancelled', finished_at=COALESCE(finished_at,CURRENT_TIMESTAMP),"
             " executor_id='',lease_until=NULL,lease_token='',heartbeat_at=NULL"
-            " WHERE id=? AND status IN ('pending','running','pending_review','scheduled','paused')",
+            " WHERE id=? AND status IN ('pending','running','pending_review','scheduled','paused','processing','uncertain','partial_success')",
             (int(job_id),),
         )
         c.execute(
@@ -1784,35 +1815,67 @@ def publish_draft_items(job_id: int) -> dict:
             c.execute(
                 "UPDATE jobs SET status='pending', finished_at=NULL,"
                 "executor_id='',lease_until=NULL,lease_token='',heartbeat_at=NULL "
-                "WHERE id=?",
+                "WHERE id=? AND status<>'cancelled'",
                 (int(job_id),),
             )
         _queue_job(int(job_id))
     return {"jobId": int(job_id), "queued": queued, **job_progress(job_id)}
 
 
+def _is_retryable_skipped(item: dict) -> bool:
+    if str(item.get('status') or '') != ITEM_SKIPPED:
+        return False
+    kind = str(item.get('error_kind') or '').strip()
+    if kind in RETRYABLE_SKIPPED_KINDS:
+        if kind == KIND_ACCOUNT_EXPIRED:
+            try:
+                cookie = str(item.get('cookie') or '')
+                account = _load_accounts([cookie]).get(cookie)
+                return bool(account and int(account.get('status') or 0) == 1)
+            except Exception:
+                return False
+        return True
+    return kind == '' and '预检' in str(item.get('error') or '')
+
+
 def retry_failed_items(job_id: int) -> dict:
-    """只重试失败的子任务（不重发已成功的账号）。"""
+    """重试失败子任务以及可恢复类型的跳过子任务（不重发已成功/在跑的项）。"""
     with get_conn() as c:
-        cur = c.execute(
-            "UPDATE publish_items SET status=?, attempts=0, error='', error_kind='', "
-            "publish_stage='', stage_status='', next_check_at=NULL, check_attempts=0, "
-            "last_checked_at=NULL, verification_started_at=NULL, finished_at=NULL "
-            "WHERE job_id=? AND status=?",
-            (ITEM_PENDING, int(job_id), ITEM_FAILED),
-        )
-        retried = cur.rowcount or 0
-        if retried:
-            c.execute(
-                "UPDATE jobs SET status='pending', finished_at=NULL,"
-                "executor_id='',lease_until=NULL,lease_token='',heartbeat_at=NULL "
-                "WHERE id=?",
-                (int(job_id),),
+        rows = c.execute(
+            "SELECT * FROM publish_items WHERE job_id=? AND status IN (?,?)",
+            (int(job_id), ITEM_FAILED, ITEM_SKIPPED),
+        ).fetchall()
+        ids = [
+            int(row['id']) for row in rows
+            if str(row['status']) == ITEM_FAILED or _is_retryable_skipped(dict(row))
+        ]
+        retried = 0
+        if ids:
+            marks = ','.join('?' for _ in ids)
+            cur = c.execute(
+                f"UPDATE publish_items SET status=?, attempts=0, error='', error_kind='', "
+                "publish_stage='', stage_status='', next_check_at=NULL, check_attempts=0, "
+                "last_checked_at=NULL, last_check_error='', verification_started_at=NULL, finished_at=NULL, "
+                "precheck_allowed=0, submitted_at=NULL "
+                f"WHERE job_id=? AND id IN ({marks}) AND status IN (?,?)",
+                [ITEM_PENDING, int(job_id), *ids, ITEM_FAILED, ITEM_SKIPPED],
             )
+            retried = cur.rowcount or 0
+            if retried:
+                c.execute(
+                    "UPDATE jobs SET status='pending', retry_count=0, finished_at=NULL,"
+                    "executor_id='',lease_until=NULL,lease_token='',heartbeat_at=NULL "
+                    "WHERE id=? AND status<>'rejected'",
+                    (int(job_id),),
+                )
+                c.execute(
+                    "UPDATE publish_records SET status='pending', finished_at=NULL, error='' "
+                    "WHERE job_id=? AND status IN ('failed','partial_success','success','cancelled','skipped')",
+                    (int(job_id),),
+                )
     if retried:
         _queue_job(int(job_id))
-    return {"jobId": int(job_id), "retried": retried, **job_progress(job_id)}
-
+    return {'jobId': int(job_id), 'retried': retried, **job_progress(job_id)}
 
 def resolve_uncertain_item(
     job_id: int,
@@ -1861,6 +1924,7 @@ def resolve_uncertain_item(
             error_kind='',
             attempts=0,
             submitted_at=None,
+            precheck_allowed=0,
             publish_stage='',
             stage_status='',
             next_check_at=None,
@@ -1870,7 +1934,7 @@ def resolve_uncertain_item(
             c.execute(
                 "UPDATE jobs SET status='pending', finished_at=NULL,"
                 "executor_id='',lease_until=NULL,lease_token='',heartbeat_at=NULL "
-                "WHERE id=?",
+                "WHERE id=? AND status<>'cancelled'",
                 (int(job_id),),
             )
         _queue_job(int(job_id))
@@ -2255,12 +2319,12 @@ def _recover_interrupted_jobs() -> list[int]:
                      WHERE job_id IN ({marks}) AND status='running'
                        AND (submitted_at IS NULL OR submitted_at='')""", job_ids)
         c.execute(f"""UPDATE publish_items
-                     SET status='uncertain',
-                         error=COALESCE(NULLIF(error,''),'进程重启时已提交到平台但结果未写入，状态未知，为避免重复发布已暂停自动重发，请人工确认后处理'),
+                     SET status='uncertain', precheck_allowed=1,
+                         error=COALESCE(NULLIF(error,''),'进程重启时已提交到平台但结果未写入，进入远端核对队列，未确认前不自动改成功'),
                          error_kind='unverified',
                          publish_stage='push',
                          stage_status='doing',
-                         next_check_at=NULL
+                         next_check_at=CURRENT_TIMESTAMP
                      WHERE job_id IN ({marks}) AND status='running'""", job_ids)
         for row in rows:
             job_id = int(row['id'])
@@ -2550,6 +2614,8 @@ def _run_job(job_id, token=None):
             cookie = str(item['cookie'] or '')
             now = time.strftime('%Y-%m-%d %H:%M:%S')
 
+            if item['status'] == ITEM_SKIPPED and str(item.get('error_kind') or '') not in RETRYABLE_SKIPPED_KINDS:
+                continue
             if item['status'] == ITEM_FAILED and int(item['attempts'] or 0) >= MAX_ITEM_ATTEMPTS:
                 continue
 
@@ -2650,11 +2716,12 @@ def _run_job(job_id, token=None):
                 with get_conn() as c:
                     claimed_item = c.execute(
                         "UPDATE publish_items SET status=?, attempts=?, started_at=? "
-                        "WHERE id=? AND status IN (?,?) AND EXISTS ("
-                        "SELECT 1 FROM jobs WHERE id=? AND authorization_state='active')",
+                        "WHERE id=? AND status IN (?,?,?) AND EXISTS ("
+                        "SELECT 1 FROM jobs WHERE id=? AND authorization_state='active'"
+                        " AND status<>'cancelled')",
                         (
                             ITEM_RUNNING, attempts, now, item_id,
-                            ITEM_PENDING, ITEM_FAILED, int(job_id),
+                            ITEM_PENDING, ITEM_FAILED, ITEM_SKIPPED, int(job_id),
                         ),
                     ).rowcount
                 if not claimed_item:
@@ -2680,11 +2747,9 @@ def _run_job(job_id, token=None):
                     # 顺序是"先令牌、再信号量"：反过来的话任务会占着并发
                     # 额度干等令牌，把平台并发浪费在什么都没干的任务上。
                     # P0-3：外层再套同账号全局串行 + 人类节律（publish/DM/评论统一入口）。
-                    from utils.account_serial import account_key, account_serial as _serial
-                    _acct_key = account_key(
-                        type, item.get('account_name'), account_id, cookie,
-                    )
-                    with _serial(_acct_key, timeout=600):
+                    from utils.account_serial import account_lock_key, account_lease
+                    _acct_key = account_lock_key(type, {'id': account_id, 'userName': item.get('account_name'), 'filePath': cookie})
+                    with account_lease(_acct_key, timeout=600):
                         heartbeat_token(int(job_id), token or "")
                         with publish_guard(account_id, type):
                             # 先落"已提交"标记，再调用平台。这样进程在发布过程中崩溃时，
@@ -2830,6 +2895,10 @@ def _finalize_job(
     """
     job_id = int(job_id)
     now = _tracking_time()
+    with get_conn() as c:
+        live_row = c.execute('SELECT status FROM jobs WHERE id=?', (job_id,)).fetchone()
+    if live_row is None or str(live_row['status'] or '') in ('cancelled', 'rejected'):
+        return
     if job is None:
         with get_conn() as c:
             row = c.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
@@ -2853,7 +2922,7 @@ def _finalize_job(
             c.execute(
                 "UPDATE jobs SET status='pending', retry_count=retry_count+1, "
                 "progress=?, finished_at=NULL,executor_id='',lease_until=NULL,"
-                "lease_token='',heartbeat_at=NULL WHERE id=?",
+                "lease_token='',heartbeat_at=NULL WHERE id=? AND status<>'cancelled'",
                 (json_dumps(progress), job_id),
             )
             if rec_id is not None:
@@ -2871,7 +2940,7 @@ def _finalize_job(
             c.execute(
                 "UPDATE jobs SET status='pending', progress=?, finished_at=NULL,"
                 "executor_id='',lease_until=NULL,lease_token='',heartbeat_at=NULL "
-                "WHERE id=?",
+                "WHERE id=? AND status<>'cancelled'",
                 (json_dumps(job_progress(job_id)), job_id),
             )
         _queue_job(job_id)
@@ -2894,10 +2963,11 @@ def _finalize_job(
     submitted = counts.get(ITEM_SUBMITTED, 0)
     processing = counts.get(ITEM_PROCESSING, 0)
     scheduled = counts.get(ITEM_SCHEDULED, 0)
+    uncertain = counts.get(ITEM_UNCERTAIN, 0)
     summary = json_dumps({
         "success": ok, "failed": bad, "skipped": skipped,
         "cancelled": cancelled, "draft": drafts, "submitted": submitted,
-        "processing": processing, "scheduled": scheduled,
+        "processing": processing, "scheduled": scheduled, "uncertain": uncertain,
     })
 
     for item in job_items(job_id):
@@ -2911,7 +2981,7 @@ def _finalize_job(
             c.execute(
                 "UPDATE jobs SET status=?, result=?, progress=?, finished_at=NULL,"
                 "executor_id='',lease_until=NULL,lease_token='',heartbeat_at=NULL "
-                "WHERE id=?",
+                "WHERE id=? AND status<>'cancelled'",
                 (status, summary, json_dumps(job_progress(job_id)), job_id),
             )
             if rec_id is not None:
@@ -2923,6 +2993,22 @@ def _finalize_job(
                 )
         return
 
+    if uncertain:
+        with get_conn() as c:
+            c.execute(
+                "UPDATE jobs SET status='uncertain', result=?, progress=?, finished_at=NULL,"
+                "executor_id='',lease_until=NULL,lease_token='',heartbeat_at=NULL "
+                "WHERE id=? AND status NOT IN ('cancelled','rejected')",
+                (summary, json_dumps(job_progress(job_id)), job_id),
+            )
+            if rec_id is not None:
+                c.execute(
+                    "UPDATE publish_records SET status='uncertain', error=?, finished_at=NULL "
+                    "WHERE job_id=? AND status IN "
+                    "('running','processing','scheduled','success','partial_success','submitted')",
+                    (f'存在 {uncertain} 条状态未知子任务，待远端核对或人工确认', job_id),
+                )
+        return
     if ok and not (bad or skipped or cancelled or drafts or submitted):
         status = 'success'
     elif ok:
@@ -2946,7 +3032,7 @@ def _finalize_job(
         c.execute(
             "UPDATE jobs SET status=?, result=?, progress=?, finished_at=?,"
             "executor_id='',lease_until=NULL,lease_token='',heartbeat_at=NULL "
-            "WHERE id=?",
+            "WHERE id=? AND status NOT IN ('cancelled','rejected')",
             (
                 status, 'ok' if status == 'success' else summary,
                 json_dumps(job_progress(job_id)), now, job_id,
@@ -3784,7 +3870,7 @@ def keeper_status() -> dict:
 def run_patrol_once():
     import asyncio
     from myUtils.auth import check_cookies_concurrently
-    from utils.account_serial import account_key
+    from utils.account_serial import account_lock_key
     db_main = Path(BASE_DIR / 'db' / 'database.db')
     if not db_main.exists():
         return []
@@ -3809,7 +3895,7 @@ def run_patrol_once():
             [
                 (
                     row['type'], row['filePath'],
-                    account_key(
+                    account_lock_key(
                         row['type'], row.get('userName'), row.get('id'),
                         row.get('filePath'),
                     ),

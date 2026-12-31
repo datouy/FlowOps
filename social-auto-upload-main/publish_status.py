@@ -4,9 +4,9 @@
 状态查询很贵：抖音、小红书每查一条作品都要启动一个持久 Chromium 并固定等待
 8 秒。账号多、作品多时，一轮追踪会启动几十次浏览器。
 
-这里用一个**按账号复用**的浏览器会话：同一个账号的多条作品共用一个
-Chromium，查询之间只重新加载页面，不再重启浏览器。查询结束后会话会在
-空闲一段时间后自动关闭。
+这里按账号分批查询，每批在独立事件循环里启动浏览器并在结束后完整关闭。
+不要把跨事件循环的 Playwright Browser 对象缓存下来跨批复用——Playwright 回调
+只会投递到创建它的事件循环，跨 loop 复用会永久挂起。
 """
 from __future__ import annotations
 
@@ -32,6 +32,9 @@ SESSION_MAX_USES = 30
 # 只有外层超时的话，被取消的任务还会在 ``finally`` 里等一个卡死的
 # ``context.close()``，等于把"读超时"换成了"关不掉"。
 QUERY_TIMEOUT_SECONDS = 120
+PER_ITEM_BUDGET_SECONDS = {1: 20, 3: 12}
+BATCH_STARTUP_BUDGET_SECONDS = 25
+MAX_BATCH_SIZE = {1: 5, 3: 8}
 
 
 def _cookie_path(item: dict) -> Path:
@@ -195,18 +198,26 @@ class _SessionPool:
         return f"{platform_type}|{cookie_path.name}"
 
     def get(self, cookie_path: Path, platform_type: int) -> _BrowserSession:
-        key = self.key_for(cookie_path, platform_type)
-        with self._lock:
-            session = self._sessions.get(key)
-            if session is not None and session.uses >= SESSION_MAX_USES:
-                logger.info("发布状态查询会话复用次数过多，重建: {}", key)
-                self._sessions.pop(key, None)
-                session = None
-            if session is None:
-                session = _BrowserSession(cookie_path, platform_type)
-                self._sessions[key] = session
-            session.last_used = time.time()
-            return session
+        # 每批使用独立会话对象，避免跨事件循环复用底层 Browser/Page。
+        session = _BrowserSession(cookie_path, platform_type)
+        session.last_used = time.time()
+        return session
+
+
+def _batch_budget_seconds(platform_type: int, count: int) -> float:
+    per_item = PER_ITEM_BUDGET_SECONDS.get(int(platform_type), 20)
+    if QUERY_TIMEOUT_SECONDS < 120:
+        return max(0.01, float(QUERY_TIMEOUT_SECONDS))
+    return max(QUERY_TIMEOUT_SECONDS, BATCH_STARTUP_BUDGET_SECONDS + int(count) * per_item)
+
+
+def _time_floor_for(item: dict) -> float | None:
+    from datetime import datetime, timedelta
+    from utils.publish_window import parse_publish_timestamp
+    stamp = parse_publish_timestamp(item.get("submitted_at")) or parse_publish_timestamp(item.get("started_at"))
+    if stamp is None:
+        return None
+    return (datetime.fromtimestamp(stamp) - timedelta(seconds=120)).timestamp()
 
     def reap_idle(self, ttl: int = SESSION_IDLE_TTL) -> int:
         """Close sessions that have been idle for too long."""
@@ -259,6 +270,7 @@ def query_publish_status(item: dict, job: dict) -> dict:
         return browser_timeout.run_async_with_timeout(
             lambda: query_published_note(
                 cookie_path, title, post_id, on_context=_capture,
+                not_before=_time_floor_for(item),
             ),
             timeout=QUERY_TIMEOUT_SECONDS,
             label="小红书作品状态回查",
@@ -276,6 +288,8 @@ def query_publish_status(item: dict, job: dict) -> dict:
         }
         client = ChannelsClient(account)
         try:
+            if post_id:
+                return client.find_post("", post_id)
             return client.find_post(title, post_id)
         finally:
             client.close()
@@ -290,6 +304,7 @@ def query_publish_status(item: dict, job: dict) -> dict:
         return browser_timeout.run_async_with_timeout(
             lambda: query_published_video(
                 cookie_path, title, post_id, on_context=_capture,
+                not_before=_time_floor_for(item),
             ),
             timeout=QUERY_TIMEOUT_SECONDS,
             label="抖音作品状态回查",
@@ -300,11 +315,47 @@ def query_publish_status(item: dict, job: dict) -> dict:
     return _unsupported(post_id)
 
 
-def query_publish_status_batch(items: list[dict], jobs: dict) -> list[dict]:
-    """Query several items, reusing one browser per account.
+def _query_error(post_id: str, error: str, verification: str = "query-error") -> dict:
+    return {
+        "verified": False, "found": False,
+        "post_id": post_id, "verification": verification, "error": error[:300],
+    }
 
-    同一账号的多条作品共用一个 Chromium，会话在整批查完之后统一关闭。
-    返回值与 ``items`` 一一对应、顺序一致。
+
+def _filter_result_window(item: dict, value: dict) -> dict:
+    from utils.publish_window import candidate_in_window
+    if not isinstance(value, dict):
+        return _query_error(str(item.get("remote_id") or ""), "查询返回格式异常")
+    wanted_id = str(item.get("remote_id") or "").strip()
+    if value.get("error"):
+        return _query_error(
+            wanted_id, str(value.get("error") or "查询失败"),
+            str(value.get("verification") or "query-error"),
+        )
+    if value.get("state") in (None, ""):
+        return _query_error(wanted_id, "查询未返回可判定状态")
+    if wanted_id and value.get("found") and str(value.get("post_id") or "") != wanted_id:
+        return {
+            "verified": False, "found": False, "state": "notfound",
+            "remote_status": "notfound", "post_id": wanted_id,
+            "verification": "post-id-mismatch",
+        }
+    if not candidate_in_window(value, _time_floor_for(item)):
+        return {
+            "verified": False, "found": False, "state": "notfound",
+            "remote_status": "notfound",
+            "post_id": wanted_id or str(value.get("post_id") or ""),
+            "verification": "outside-time-window",
+        }
+    return value
+
+
+def query_publish_status_batch(items: list[dict], jobs: dict) -> list[dict]:
+    """Query several items, reusing one browser per account chunk.
+
+    同一账号按平台上限切小批（抖音最多 8 条、小红书最多 5 条），整批预算按
+    条数计算。每查完一条就写入共享字典，外层超时时保留已查完的结果，
+    只对未完成的剩余条目标记无 state 的可重试错误。
     """
     results: list[dict] = [None] * len(items or [])  # type: ignore[list-item]
     by_cookie: dict[str, list[tuple[int, int, dict, dict]]] = {}
@@ -312,127 +363,114 @@ def query_publish_status_batch(items: list[dict], jobs: dict) -> list[dict]:
         job = jobs.get(int(item.get("job_id") or 0)) or {}
         platform_type = int(job.get("type") or item.get("type") or 0)
         if platform_type not in (1, 3):
-            # 视频号走 HTTP 接口，本来就不需要浏览器。
-            results[index] = query_publish_status(item, job)
+            try:
+                raw = query_publish_status(item, job)
+            except Exception as exc:
+                raw = _query_error(str(item.get("remote_id") or ""), str(exc))
+            results[index] = _filter_result_window(item, raw)
             continue
         try:
             cookie_path = _cookie_path(item)
         except Exception as exc:
-            results[index] = {
-                "verified": False,
-                "found": False,
-                "state": "unknown",
-                "remote_status": "unknown",
-                "post_id": str(item.get("remote_id") or ""),
-                "verification": "cookie-missing",
-                "error": str(exc),
-            }
+            results[index] = _query_error(
+                str(item.get("remote_id") or ""), str(exc), "cookie-missing",
+            )
             continue
         key = f"{platform_type}|{cookie_path.name}"
         by_cookie.setdefault(key, []).append(
             (index, platform_type, item, job)
         )
 
-    for key, group in by_cookie.items():
+    for _key, group in by_cookie.items():
         platform_type = group[0][1]
-        cookie_path = _cookie_path(group[0][2])
-        session = _pool.get(cookie_path, platform_type)
+        chunk_size = MAX_BATCH_SIZE.get(platform_type, 5)
+        for offset in range(0, len(group), chunk_size):
+            chunk = group[offset: offset + chunk_size]
+            cookie_path = _cookie_path(chunk[0][2])
+            session = _pool.get(cookie_path, platform_type)
+            shared_out: dict[int, dict] = {}
 
-        async def _run(entries, _session=session):
-            """整个会话的生命周期都在这一个事件循环里。
-
-            浏览器必须在**创建它的那个 loop** 里关闭：跨 loop ``close()``
-            会抛 "attached to a different loop"，浏览器进程留在后台，
-            Profile 锁也释放不掉。所以打开和关闭必须放在同一个协程里。
-            """
-            page = None
-            try:
-                page = await _session._ensure_page()
-                out = []
-                for _index, _ptype, item, job in entries:
-                    title = str(job.get("title") or "")
-                    post_id = str(item.get("remote_id") or "")
-                    try:
-                        # 整批共用一份总预算：查询的作品越多，单条能分到的
-                        # 时间越少，但总量始终有界，不会出现"第 30 条永远等下去"。
-                        budget = browser_timeout.Deadline(
-                            seconds=QUERY_TIMEOUT_SECONDS,
-                            label="批量作品状态回查",
+            async def _run(entries, _session=session, _out=shared_out):
+                try:
+                    page = await _session._ensure_page()
+                    for _index, _ptype, item, job in entries:
+                        title = str(job.get("title") or "")
+                        post_id = str(item.get("remote_id") or "")
+                        per_budget = browser_timeout.Deadline(
+                            seconds=PER_ITEM_BUDGET_SECONDS.get(platform_type, 20),
+                            label="单条作品状态回查",
                         )
-                        if platform_type == 1:
-                            from uploader.xiaohongshu_uploader.main import (
-                                query_published_note_in_page,
-                            )
-
-                            out.append(
-                                await query_published_note_in_page(
-                                    page, title, post_id, deadline=budget,
+                        try:
+                            if platform_type == 1:
+                                from uploader.xiaohongshu_uploader.main import (
+                                    query_published_note_in_page,
                                 )
-                            )
-                        else:
-                            from uploader.douyin_uploader.main import (
-                                query_published_video_in_page,
-                            )
-
-                            out.append(
-                                await query_published_video_in_page(
-                                    page, title, post_id, deadline=budget,
+                                value = await query_published_note_in_page(
+                                    page, title, post_id, deadline=per_budget,
+                                    not_before=_time_floor_for(item),
                                 )
+                            else:
+                                from uploader.douyin_uploader.main import (
+                                    query_published_video_in_page,
+                                )
+                                value = await query_published_video_in_page(
+                                    page, title, post_id, deadline=per_budget,
+                                    not_before=_time_floor_for(item),
+                                )
+                            _out[_index] = value
+                        except Exception as exc:
+                            _out[_index] = _query_error(post_id, str(exc)[:300])
+                    return True
+                finally:
+                    try:
+                        if _session.context is not None:
+                            await browser_timeout.close_async_resource_async(
+                                _session.context, label="关闭批量回查浏览器",
                             )
-                    except Exception as exc:
-                        out.append({
-                            "verified": False,
-                            "found": False,
-                            "state": "unknown",
-                            "remote_status": "unknown",
-                            "post_id": post_id,
-                            "verification": "query-error",
-                            "error": str(exc)[:300],
-                        })
-                return out
-            finally:
-                # 在同一个 loop 里关闭浏览器。关闭本身也要有界：浏览器进程
-                # 僵死时 close() 可能永远不返回，清理动作卡住就等于 Profile
-                # 锁永远不释放。
-                await _session.close()
+                    except Exception:
+                        pass
+                    _session.context = None
+                    _session.page = None
+                    try:
+                        if _session.playwright is not None:
+                            await _session.playwright.stop()
+                    except Exception:
+                        pass
+                    _session.playwright = None
 
-        try:
+            budget = _batch_budget_seconds(platform_type, len(chunk))
             with session.lock:
-                # 用独立线程跑：``asyncio.wait_for`` 超时后会等被取消的任务
-                # 真正结束，如果任务的清理动作（关闭浏览器）也卡住，
-                # ``wait_for`` 自己就变成永久等待。线程版到点就返回。
-                #
-                # 超时后还要强杀浏览器：后台线程可能永远卡在响应体读取上，
-                # 走不到 finally，Profile 锁就永远不释放——同账号的后续
-                # 私信发送会一直等这把锁。
-                batch = browser_timeout.run_async_with_timeout(
-                    lambda: _run(group),
-                    timeout=QUERY_TIMEOUT_SECONDS,
-                    label="批量作品状态回查",
-                    on_timeout=lambda: _kill_session_browser(session),
-                )
-            session.uses += len(group)
+                try:
+                    browser_timeout.run_async_with_timeout(
+                        lambda: _run(chunk),
+                        timeout=budget,
+                        label="批量作品状态回查",
+                        on_timeout=lambda: _kill_session_browser(session),
+                    )
+                except Exception as exc:
+                    message = str(exc)[:300] or "平台状态查询超时或已取消"
+                    logger.warning("批量状态查询部分失败（{}）: {}", _key, message)
+                    for entry in chunk:
+                        if entry[0] not in shared_out:
+                            shared_out[entry[0]] = _query_error(
+                                str(entry[2].get("remote_id") or ""), message,
+                            )
+            session.uses += len(chunk)
             session.last_used = time.time()
-            for entry, value in zip(group, batch):
-                results[entry[0]] = value
-        except Exception as exc:
-            message = str(exc)[:300] or "平台状态查询超时或已取消"
-            logger.warning("批量状态查询失败（{}）: {}", key, message)
-            for entry in group:
-                results[entry[0]] = {
-                    "verified": False,
-                    "found": False,
-                    "state": "unknown",
-                    "remote_status": "unknown",
-                    "post_id": str(entry[2].get("remote_id") or ""),
-                    "verification": "query-error",
-                    "error": message,
-                }
-        finally:
-            with _pool._lock:
-                _pool._sessions.pop(session.key_for(cookie_path, platform_type), None)
+            for entry in chunk:
+                raw = shared_out.get(entry[0])
+                results[entry[0]] = _filter_result_window(
+                    entry[2],
+                    raw if raw is not None else _query_error(
+                        str(entry[2].get("remote_id") or ""), "该条目查询超时未完成",
+                    ),
+                )
+            if session.uses >= SESSION_MAX_USES:
+                try:
+                    _close_session(session)
+                except Exception:
+                    pass
     return results
-
 
 def reap_idle_sessions(ttl: int = SESSION_IDLE_TTL) -> int:
     """Public wrapper: close idle browser sessions."""

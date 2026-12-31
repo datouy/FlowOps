@@ -193,7 +193,8 @@ class ChannelsClient:
         title = clean_text(title, 300)
         post_id = clean_text(post_id, 300)
         selected = None
-        for query in ((title, "") if title else ("",)):
+        queries = ("",) if post_id else ((title, "") if title else ("",))
+        for query in queries:
             data = self._request(
                 "/post/post_list",
                 {"offset": 0, "pageSize": 50, "query": query},
@@ -204,7 +205,7 @@ class ChannelsClient:
                 (item for item in posts if post_id and item.get("post_id") == post_id),
                 None,
             )
-            if selected is None:
+            if selected is None and not post_id:
                 selected = match_tencent_post([data], title)
             if selected is not None:
                 break
