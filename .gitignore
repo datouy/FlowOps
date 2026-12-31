@@ -119,8 +119,6 @@ social-auto-upload-main/.github/
 !.github/SUPPORT.md
 !.github/PULL_REQUEST_TEMPLATE.md
 /social-auto-upload-main/.github/
-social-auto-upload-main/sau_frontend/e2e/
-social-auto-upload-main/sau_frontend/playwright.config.js
 social-auto-upload-main/sau_frontend/src/api/task.test.js
 social-auto-upload-main/sau_frontend/src/utils/dm-format.test.js
 scripts/smoke_*.py
