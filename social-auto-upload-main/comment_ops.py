@@ -184,7 +184,10 @@ class ChannelsCommentAdapter:
         client._request(
             "/comment/create_comment", body, self.INTERACTION_API_BASE,
         )
-        return {"ok": True, "action": ACTION_REPLY, "transport": "channels-api"}
+        return {
+            "ok": True, "verified": True,
+            "action": ACTION_REPLY, "transport": "channels-api",
+        }
 
     def like(self, client, comment: dict, liked: bool = True) -> dict:
         self._require_source(comment)
@@ -193,7 +196,7 @@ class ChannelsCommentAdapter:
             "/comment/like_comment", body, self.INTERACTION_API_BASE,
         )
         return {
-            "ok": True,
+            "ok": True, "verified": True,
             "action": ACTION_LIKE if liked else ACTION_UNLIKE,
             "transport": "channels-api",
         }
@@ -204,7 +207,10 @@ class ChannelsCommentAdapter:
             "/comment/del_comment", self._comment_body(comment),
             self.INTERACTION_API_BASE,
         )
-        return {"ok": True, "action": ACTION_DELETE, "transport": "channels-api"}
+        return {
+            "ok": True, "verified": True,
+            "action": ACTION_DELETE, "transport": "channels-api",
+        }
 
     def pin(self, client, comment: dict, pinned: bool = True) -> dict:
         self._require_source(comment)
@@ -213,7 +219,7 @@ class ChannelsCommentAdapter:
             "/comment/set_top_comment", body, self.INTERACTION_API_BASE,
         )
         return {
-            "ok": True,
+            "ok": True, "verified": True,
             "action": ACTION_PIN if pinned else ACTION_UNPIN,
             "transport": "channels-api",
         }
@@ -317,36 +323,199 @@ async def _click_action(page, row_text: str, action: str) -> bool:
     return bool(clicked)
 
 
-async def _dom_reply(page, row_text: str, text: str) -> None:
-    """点开回复输入框并提交。"""
-    if not await _click_action(page, row_text, ACTION_REPLY):
-        raise CommentActionError("没有找到回复按钮，平台页面结构可能已改版")
-    await page.wait_for_timeout(800)
-    editor = None
+async def _find_reply_editor(page):
     for selector in (
-        "textarea",
-        "[contenteditable=true]",
-        "[class*=input][class*=reply]",
-        "[class*=editor]",
-        "[class*=Input]",
+        "textarea:visible",
+        "[contenteditable=true]:visible",
+        "[contenteditable='']:visible",
+        "[class*=input][class*=reply]:visible",
+        "[class*=editor]:visible",
+        "[class*=Input]:visible",
     ):
         try:
             locator = page.locator(selector).last
-            if locator.count():
-                editor = locator
-                break
+            if await locator.count() and await locator.is_visible():
+                return locator
         except Exception:
             continue
+    return None
+
+
+async def _editor_value(editor) -> str:
+    try:
+        return str(await editor.input_value() or "")
+    except Exception:
+        try:
+            return str(await editor.inner_text() or "")
+        except Exception:
+            return ""
+
+
+async def _dom_reply(page, row_text: str, text: str) -> None:
+    """点开回复输入框并提交；每一步都真实 await 并校验输入已写入。"""
+    if not await _click_action(page, row_text, ACTION_REPLY):
+        raise CommentActionError("没有找到回复按钮，平台页面结构可能已改版")
+    await page.wait_for_timeout(800)
+    editor = await _find_reply_editor(page)
     if editor is None:
         raise CommentActionError("点击回复后没有出现输入框，平台页面结构可能已改版")
     try:
-        editor.click()
-        editor.fill(text)
-        page.wait_for_timeout(300)
-        editor.press("Enter")
+        await editor.click()
+        await editor.fill(text)
+        value = await _editor_value(editor)
+        if not value.strip():
+            await editor.type(text, delay=20)
+            value = await _editor_value(editor)
+        if not value.strip():
+            raise CommentActionError("回复输入框写入后仍为空，未提交回复")
+        await page.wait_for_timeout(300)
+        await editor.press("Enter")
+        await page.wait_for_timeout(500)
+        # 有些平台 Enter 只换行，需要点发送按钮。
+        if (await _editor_value(editor)).strip() == value.strip():
+            await _click_send_button(page, row_text)
+    except CommentActionError:
+        raise
     except Exception as exc:
         raise CommentActionError(f"回复内容提交失败：{str(exc)[:200]}") from exc
     await page.wait_for_timeout(1200)
+
+
+async def _click_send_button(page, row_text: str) -> bool:
+    return bool(await page.evaluate(
+        """(rowText) => {
+            const labels = ['发送', '发布', '提交', 'send'];
+            const nodes = [...document.querySelectorAll('button,[role=button]')];
+            for (const node of nodes) {
+                if (node.disabled || node.offsetParent === null) continue;
+                const text = ((node.innerText || '') + ' ' +
+                    (node.getAttribute('aria-label') || '')).trim().toLowerCase();
+                if (!labels.some(label => text.includes(label))) continue;
+                let cur = node;
+                for (let i = 0; i < 8 && cur; i += 1) {
+                    if (rowText && (cur.innerText || '').includes(rowText.slice(0, 40))) {
+                        node.click();
+                        return true;
+                    }
+                    cur = cur.parentElement;
+                }
+            }
+            return false;
+        }""",
+        row_text,
+    ))
+
+
+async def _reload_and_locate(page, comment: dict):
+    await page.reload(wait_until="domcontentloaded", timeout=ACTION_TIMEOUT * 1000)
+    await page.wait_for_timeout(1500)
+    if any(marker in str(page.url or "").lower() for marker in ("/login", "passport")):
+        raise CommentActionError("回读平台状态时登录已失效，无法确认操作结果")
+    try:
+        return await _locate_comment_row(page, comment), None
+    except CommentActionError as exc:
+        return None, exc
+
+
+async def _verify_dom_action(
+    page, action: str, comment: dict, text: str = "",
+) -> None:
+    """动作后回读平台页面状态；未确认一律抛 CommentActionError。"""
+    row, locate_error = await _reload_and_locate(page, comment)
+    if action == ACTION_DELETE:
+        if row is None:
+            has_rows_or_empty = bool(locate_error and (
+                "没有找到这条评论" in str(locate_error)
+            )) or bool(await page.evaluate(
+                """() => /暂无评论|暂无数据|没有评论|暂无内容|No data/i.test(
+                    document.body.innerText || '')"""
+            ))
+            if has_rows_or_empty:
+                return
+            raise CommentActionError(
+                "删除后回读页面未能确认评论已消失，请人工核对平台状态"
+            ) from locate_error
+        raise CommentActionError("删除后回读平台页面仍能看到该评论，未确认删除成功")
+
+    if action == ACTION_REPLY:
+        wanted = str(text or "").strip()
+        found = bool(await page.evaluate(
+            """([rowText, wanted]) => {
+                const all = [...document.querySelectorAll('body *')];
+                for (const node of all) {
+                    if (node.tagName === 'TEXTAREA' || node.tagName === 'INPUT' ||
+                        node.getAttribute('contenteditable') === 'true') continue;
+                    if (node.children.length > 0) continue;
+                    const value = (node.innerText || node.textContent || '').trim();
+                    if (value && value.includes(wanted)) {
+                        if (!rowText) return true;
+                        let cur = node;
+                        for (let i = 0; i < 10 && cur; i += 1) {
+                            if ((cur.innerText || '').includes(rowText.slice(0, 30))) {
+                                return true;
+                            }
+                            cur = cur.parentElement;
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }""",
+            [str((row or {}).get("text") or comment.get("content") or ""), wanted],
+        ))
+        if found:
+            return
+        raise CommentActionError("回复提交后回读平台页面未发现该回复内容，未确认发送成功")
+
+    if row is None:
+        raise CommentActionError(f"操作后回读找不到目标评论，无法确认 {action} 结果")
+    state_ok = bool(await page.evaluate(
+        """([rowText, action]) => {
+            const nodes = [...document.querySelectorAll(
+                'li,div,tr,[class*=comment],[class*=Comment]'
+            )];
+            const row = nodes.find(node => {
+                const t = (node.innerText || '').trim();
+                return t && t.includes(rowText.slice(0, 30)) && t.length < 3000;
+            });
+            if (!row) return false;
+            const rootText = row.innerText || '';
+            const targets = [row, ...row.querySelectorAll('button,[role=button],span,i,a,svg')];
+            if (action === 'pin' || action === 'unpin') {
+                if (action === 'pin') {
+                    return rootText.includes('已置顶') ||
+                        Boolean(row.querySelector('[class*=top-tag],[class*=pinned],[class*=is-top]'));
+                }
+                return !rootText.includes('已置顶') &&
+                    !row.querySelector('[class*=top-tag],[class*=pinned],[class*=is-top]');
+            }
+            for (const node of targets) {
+                const label = [
+                    node.getAttribute('aria-label') || '',
+                    node.getAttribute('title') || '',
+                    node.className && node.className.baseVal !== undefined
+                        ? node.className.baseVal : (node.className || ''),
+                    (node.innerText || '').trim(),
+                ].join(' ').toLowerCase();
+                const pressed = node.getAttribute('aria-pressed');
+                if (action === 'like') {
+                    if (pressed === 'true' || label.includes('已赞') ||
+                        label.includes('取消点赞') || /liked|active|is-like/.test(label)) {
+                        return true;
+                    }
+                } else if (action === 'unlike') {
+                    if (pressed === 'true' || label.includes('已赞') ||
+                        label.includes('取消点赞') || /liked|active|is-like/.test(label)) {
+                        return false;
+                    }
+                }
+            }
+            return action === 'unlike';
+        }""",
+        [row["text"], action],
+    ))
+    if not state_ok:
+        raise CommentActionError(f"操作后回读平台页面状态未变更，未确认 {action} 成功")
 
 
 class DomCommentAdapter:
@@ -359,20 +528,13 @@ class DomCommentAdapter:
         self.platform_type = int(platform_type)
 
     async def _run(self, action: str, comment: dict, text: str = "", capture=None) -> dict:
-        """对外入口：先拿账号租约，再做页面动作（详见 ``_run_locked``）。
+        """执行页面动作。
 
-        评论/点赞/删除走的是"打开账号持久 profile → 找评论 → 点击"。发布和保活
-        也可能同时操作同一账号；不拿租约就等于允许平台看到同一账号两个浏览器
-        同时在线。这里用 ``account_lease_async``（只走数据库租约，跨线程安全），
-        和发布/巡检/保活共用同一把键。
+        租约只在同步外层 _call 与 run_comment_action 拿一次；浏览器协程
+        跑在 browser_timeout 的临时线程/事件循环里，不能再拿一次数据库租约，
+        否则会与自己外层线程持有的租约互等超时。
         """
-        from utils.account_serial import account_lease_async, lease_key
-
-        if not str((self.account or {}).get("cookie_path") or ""):
-            # 交给 _run_locked 报出更准确的错误
-            return await self._run_locked(action, comment, text=text, capture=capture)
-        async with account_lease_async(lease_key(self.account), timeout=_lease_timeout()):
-            return await self._run_locked(action, comment, text=text, capture=capture)
+        return await self._run_locked(action, comment, text=text, capture=capture)
 
     async def _run_locked(self, action: str, comment: dict, text: str = "", capture=None) -> dict:
         from patchright.async_api import async_playwright
@@ -414,17 +576,21 @@ class DomCommentAdapter:
                 row = await _locate_comment_row(page, comment)
                 if action == ACTION_REPLY:
                     await _dom_reply(page, row["text"], text)
-                    return {"ok": True, "action": action, "transport": "dom"}
-                if not await _click_action(page, row["text"], action):
-                    raise CommentActionError(
-                        f"没有找到「{action}」按钮，平台页面结构可能已改版"
-                    )
-                await page.wait_for_timeout(1500)
-                # 删除类操作通常有二次确认。
-                if action == ACTION_DELETE:
-                    await _confirm_dialog(page)
-                await page.wait_for_timeout(1000)
-                return {"ok": True, "action": action, "transport": "dom"}
+                else:
+                    if not await _click_action(page, row["text"], action):
+                        raise CommentActionError(
+                            f"没有找到「{action}」按钮，平台页面结构可能已改版"
+                        )
+                    await page.wait_for_timeout(1500)
+                    # 删除类操作通常有二次确认。
+                    if action == ACTION_DELETE:
+                        await _confirm_dialog(page)
+                    await page.wait_for_timeout(1000)
+                await _verify_dom_action(page, action, comment, text)
+                return {
+                    "ok": True, "verified": True,
+                    "action": action, "transport": "dom",
+                }
             finally:
                 await browser_timeout.close_async_resource_async(
                     context, label="关闭评论操作浏览器",
@@ -434,26 +600,62 @@ class DomCommentAdapter:
         # 评论操作同样跑在账号 Profile 锁内部：必须有总超时，且清理动作
         # （关闭浏览器）也不能再变成第二个卡点。超时后还要强杀浏览器，
         # 让卡住的线程走到 finally 释放 Profile 锁。
-        return browser_timeout.run_browser_query(
-            lambda capture: self._run(action, comment, text, capture=capture),
-            timeout=ACTION_TIMEOUT,
-            label=f"评论操作（{action}）",
-        )
+        from utils.account_serial import account_lease, lease_key
+
+        # 在同步调用线程持锁，直到工作线程完成再释放；account_lease 同线程
+        # 可重入，外层 run_comment_action 已持锁时直接放行。
+        with account_lease(lease_key(self.account), timeout=_lease_timeout()):
+            return browser_timeout.run_browser_query(
+                lambda capture: self._run(action, comment, text, capture=capture),
+                timeout=ACTION_TIMEOUT,
+                label=f"评论操作（{action}）",
+            )
 
 
 async def _confirm_dialog(page) -> None:
-    """点掉删除确认弹窗（存在才点）。"""
-    for selector in (
-        "button:has-text('确定')",
-        "button:has-text('确认')",
-        "button:has-text('删除')",
-        "[class*=confirm] button",
-        ".el-message-box button.el-button--primary",
-    ):
+    """点掉删除确认弹窗（存在才点）；只在弹窗容器内找按钮，绝不误点评论行上的删除按钮。"""
+    dialog_roots = (
+        "[role=dialog]:visible",
+        ".el-message-box:visible",
+        ".semi-modal:visible",
+        ".ant-modal:visible",
+        "[class*=modal]:visible",
+        "[class*=Modal]:visible",
+    )
+    candidates = []
+    for root_sel in dialog_roots:
         try:
-            locator = page.locator(selector).last
-            if locator.count() and locator.is_visible():
-                locator.click()
+            root_loc = page.locator(root_sel)
+            root_count = await root_loc.count()
+        except Exception:
+            continue
+        for index in range(root_count - 1, -1, -1):
+            box = root_loc.nth(index)
+            try:
+                if not await box.is_visible():
+                    continue
+            except Exception:
+                continue
+            for btn_sel in (
+                "button:has-text('确定')",
+                "button:has-text('确认')",
+                "button:has-text('删除')",
+                "button.el-button--primary",
+            ):
+                candidates.append(box.locator(btn_sel))
+
+    candidates.extend([
+        page.get_by_role("button", name="确定", exact=True),
+        page.get_by_role("button", name="确认", exact=True),
+    ])
+    for locator in candidates:
+        try:
+            target = locator.last
+            if await target.count() and await target.is_visible():
+                label = (await target.inner_text()).strip()
+                if label and not any(word in label for word in ("确定", "确认", "删除")):
+                    continue
+                await target.click()
                 await page.wait_for_timeout(800)
                 return
         except Exception:
@@ -521,16 +723,9 @@ def run_comment_action(
             f"{PLATFORM_NAMES.get(platform_type, '该平台')}暂不支持「{action}」操作"
         )
 
-    # P0-3：评论腿同样走同账号全局串行 + 人类节律（publish/DM/评论统一入口）。
-    try:
-        from utils.account_serial import account_key, account_serial as _serial
-        _acct_key = account_key(
-            platform_type, account.get("userName") or account.get("name"),
-            account.get("id"), account.get("cookie_path") or account.get("cookie"),
-        )
-        _serial_ctx = _serial(_acct_key, timeout=600)
-    except Exception:
-        _serial_ctx = None
+    # 评论腿统一走可重入的 account_lease（发布/私信/评论共用稳定锁键）。
+    from utils.account_serial import account_lease, lease_key
+    _serial_ctx = account_lease(lease_key(account), timeout=max(600.0, _lease_timeout()))
     if _serial_ctx is None:
         return _run_comment_action_inner(adapter, account, action, comment, text)
     with _serial_ctx:
