@@ -27,7 +27,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { API_BASE, withToken } from '@/config'
@@ -87,12 +87,9 @@ async function pushRoi() {
 }
 
 watch(() => route.query.view, value => {
+  if (route.name !== 'Insights') return
   activeView.value = normalizeView(value)
 }, { immediate: true })
-
-onMounted(() => {
-  if (!route.query.view) router.replace({ path: '/insights', query: { ...route.query, view: 'overview' } })
-})
 </script>
 
 <style scoped lang="scss">

@@ -17,30 +17,30 @@
         </button>
       </nav>
       <section class="settings-main">
-        <component
-          :is="currentComponent"
-          :key="activeView"
-          embedded
-          :initial-filter="route.query.filter || ''"
-          :initial-search="route.query.q || ''"
-        />
+        <AccountManagement v-if="activeView === 'accounts'" embedded :initial-filter="route.query.filter || ''" :initial-search="route.query.q || ''" />
+        <DouyinOfficial v-if="activeView === 'douyin-official'" embedded />
+        <UserManagement v-if="activeView === 'team'" embedded />
+        <AccountSecurity v-if="activeView === 'security'" embedded />
+        <MaterialManagement v-if="activeView === 'materials'" embedded />
+        <OpsConsole v-if="activeView === 'diagnostics'" embedded />
+        <About v-if="activeView === 'about'" embedded />
       </section>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Connection, DataAnalysis, InfoFilled, Lock, Picture, User, UserFilled } from '@element-plus/icons-vue'
-import AccountManagement from './AccountManagement.vue'
-import DouyinOfficial from './DouyinOfficial.vue'
-import MaterialManagement from './MaterialManagement.vue'
-import OpsConsole from './OpsConsole.vue'
-import UserManagement from './UserManagement.vue'
-import AccountSecurity from './AccountSecurity.vue'
-import About from './About.vue'
 import { useUserStore } from '@/stores/user'
+const AccountManagement = defineAsyncComponent(() => import('./AccountManagement.vue'))
+const DouyinOfficial = defineAsyncComponent(() => import('./DouyinOfficial.vue'))
+const UserManagement = defineAsyncComponent(() => import('./UserManagement.vue'))
+const AccountSecurity = defineAsyncComponent(() => import('./AccountSecurity.vue'))
+const MaterialManagement = defineAsyncComponent(() => import('./MaterialManagement.vue'))
+const OpsConsole = defineAsyncComponent(() => import('./OpsConsole.vue'))
+const About = defineAsyncComponent(() => import('./About.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -55,21 +55,21 @@ const itemDefinitions = [
   { value: 'about', label: '关于', icon: InfoFilled, permissions: [] }
 ]
 const items = computed(() => itemDefinitions.filter(item => !item.permissions.length || userStore.canAny(...item.permissions)))
-const components = {
-  accounts: AccountManagement,
-  'douyin-official': DouyinOfficial,
-  team: UserManagement,
-  security: AccountSecurity,
-  materials: MaterialManagement,
-  diagnostics: OpsConsole,
-  about: About
+const panels = {
+  accounts: true,
+  'douyin-official': true,
+  team: true,
+  security: true,
+  materials: true,
+  diagnostics: true,
+  about: true,
 }
+
 const activeView = ref('about')
-const currentComponent = computed(() => components[activeView.value] || AccountManagement)
 
 function normalizeView(value) {
   const allowed = items.value.some(item => item.value === value)
-  return Object.prototype.hasOwnProperty.call(components, value) && allowed
+  return Object.prototype.hasOwnProperty.call(panels, value) && allowed
     ? value
     : (items.value[0]?.value || 'about')
 }
@@ -79,16 +79,13 @@ function setView(value) {
 }
 
 watch(() => route.query.view, value => {
+  if (route.name !== 'Settings') return
   const normalized = normalizeView(value)
   activeView.value = normalized
   if (value && value !== normalized) {
     router.replace({ path: '/settings', query: { ...route.query, view: normalized } })
   }
 }, { immediate: true })
-
-onMounted(() => {
-  if (!route.query.view) router.replace({ path: '/settings', query: { ...route.query, view: normalizeView() } })
-})
 </script>
 
 <style scoped lang="scss">

@@ -9,19 +9,16 @@
       <button :class="{ active: activeView === 'comments' }" @click="setView('comments')">评论</button>
     </nav>
 
-    <component
-      :is="activeView === 'messages' ? Messages : Comments"
-      :key="`${activeView}:${route.query.contact || ''}:${route.query.status || ''}`"
-      embedded
-    />
+    <Messages v-if="activeView === 'messages'" embedded />
+    <Comments v-if="activeView === 'comments'" embedded />
   </div>
 </template>
 
 <script setup>
-import { onMounted, ref, watch } from 'vue'
+import { defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import Messages from './Messages.vue'
-import Comments from './Comments.vue'
+const Messages = defineAsyncComponent(() => import('./Messages.vue'))
+const Comments = defineAsyncComponent(() => import('./Comments.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -36,12 +33,9 @@ function setView(value) {
 }
 
 watch(() => route.query.view, value => {
+  if (route.name !== 'Inbox') return
   activeView.value = normalizeView(value)
 }, { immediate: true })
-
-onMounted(() => {
-  if (!route.query.view) router.replace({ path: '/inbox', query: { ...route.query, view: 'messages' } })
-})
 </script>
 
 <style scoped lang="scss">

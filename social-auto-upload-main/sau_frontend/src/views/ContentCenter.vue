@@ -19,22 +19,29 @@
       >{{ item.label }}</button>
     </nav>
 
-    <component :is="currentComponent" :key="viewKey" embedded />
+    <ContentLibrary v-if="activeView === 'library'" embedded />
+    <PostComposer v-if="activeView === 'compose'" :key="'compose:' + (route.query.id || '')" embedded />
+    <PublishCalendar v-if="activeView === 'calendar'" embedded />
+    <ContentPack v-if="activeView === 'pack'" embedded />
+    <AIContent v-if="activeView === 'ai'" embedded />
+    <Review v-if="activeView === 'review'" embedded />
+    <TopicLibrary v-if="activeView === 'topics'" embedded />
+    <KnowledgeBase v-if="activeView === 'knowledge'" embedded />
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import ContentLibrary from './content/ContentLibrary.vue'
-import PostComposer from './content/PostComposer.vue'
-import PublishCalendar from './PublishCalendar.vue'
-import ContentPack from './ContentPack.vue'
-import AIContent from './AIContent.vue'
-import Review from './Review.vue'
-import TopicLibrary from './content/TopicLibrary.vue'
-import KnowledgeBase from './content/KnowledgeBase.vue'
 import { useUserStore } from '@/stores/user'
+const ContentLibrary = defineAsyncComponent(() => import('./content/ContentLibrary.vue'))
+const PostComposer = defineAsyncComponent(() => import('./content/PostComposer.vue'))
+const PublishCalendar = defineAsyncComponent(() => import('./PublishCalendar.vue'))
+const ContentPack = defineAsyncComponent(() => import('./ContentPack.vue'))
+const AIContent = defineAsyncComponent(() => import('./AIContent.vue'))
+const Review = defineAsyncComponent(() => import('./Review.vue'))
+const TopicLibrary = defineAsyncComponent(() => import('./content/TopicLibrary.vue'))
+const KnowledgeBase = defineAsyncComponent(() => import('./content/KnowledgeBase.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -53,18 +60,15 @@ const viewDefinitions = [
 const views = computed(() => viewDefinitions.filter(item => userStore.canAny(...item.permissions)))
 
 const components = {
-  library: ContentLibrary,
-  compose: PostComposer,
-  calendar: PublishCalendar,
-  pack: ContentPack,
-  ai: AIContent,
-  review: Review,
-  topics: TopicLibrary,
-  knowledge: KnowledgeBase
+  library: true,
+  compose: true,
+  calendar: true,
+  pack: true,
+  ai: true,
+  review: true,
+  topics: true,
+  knowledge: true,
 }
-
-const currentComponent = computed(() => components[activeView.value] || ContentLibrary)
-const viewKey = computed(() => `${activeView.value}:${route.query.id || ''}`)
 
 function viewAllowed(value) {
   if (value === 'compose') return userStore.can('content.edit')
@@ -97,16 +101,13 @@ function newPost() {
 }
 
 watch(() => route.query.view, value => {
+  if (route.name !== 'Content') return
   const normalized = normalizeView(value)
   activeView.value = normalized
   if (value && value !== normalized) {
     router.replace({ path: '/content', query: { ...route.query, view: normalized } })
   }
 }, { immediate: true })
-
-onMounted(() => {
-  if (!route.query.view) router.replace({ path: '/content', query: { ...route.query, view: defaultView() } })
-})
 </script>
 
 <style scoped lang="scss">

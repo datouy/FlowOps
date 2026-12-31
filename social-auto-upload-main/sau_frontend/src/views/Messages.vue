@@ -947,6 +947,9 @@ function restoreDraft(id) {
 }
 
 watch(replyText, saveCurrentDraft)
+watch(() => route.query.contact, (value, old) => {
+  if (value && value !== old) openRoutedConversation()
+})
 const webhookUrl = computed(() => `${apiBase}/dm/inbound`)
 const webhookExample = computed(() => `POST ${webhookUrl.value}
 Content-Type: application/json
