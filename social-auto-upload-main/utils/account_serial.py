@@ -45,13 +45,122 @@ _PLATFORM_KEYS = {
 def account_key(
     platform="", account_name="", account_id="", cookie="",
 ) -> str:
-    """生成发布、私信、评论共用的稳定账号键。"""
+    """生成发布、私信、评论共用的稳定账号键。
+
+    锁键只使用不可变主键 ``account:{platform_type}:{user_info.id}``：
+    昵称、历史名字和 Cookie 文件名只用于展示与兜底解析，绝不参与主键计算，
+    否则改一次昵称或从私信联系人昵称入口进来就会绕开同一把锁。
+    """
     platform_text = str(platform or "").strip().lower()
     platform_key = _PLATFORM_KEYS.get(platform_text, platform_text or "unknown")
-    identity = str(
-        account_name or account_id or Path(str(cookie or "")).name or "unknown"
-    ).strip()
+    # 注意 account_id=0 / "" 不能误回退到昵称；只有 None 表示未提供。
+    if account_id is not None and str(account_id).strip() not in ("", "0"):
+        identity = str(account_id).strip()
+    else:
+        # 没有 user_info.id 的旧调用：优先用凭据文件名（相对稳定），最后才用名字。
+        cookie_name = Path(str(cookie or "")).name.strip()
+        identity = cookie_name or str(account_name or "").strip() or "unknown"
     return f"account:{platform_key}:{identity}"
+
+
+def account_lock_key(
+    platform: Any = "",
+    account: dict | None = None,
+    *,
+    account_id: Any = None,
+    account_name: str = "",
+    cookie: str = "",
+    channel_id: str = "",
+) -> str:
+    """解析统一锁键；能从 ``user_info`` 反查到主键时绝不使用昵称/旧名字。"""
+    payload = dict(account or {}) if isinstance(account, dict) else {}
+    resolved_platform = (
+        platform or payload.get("type") or payload.get("platform") or ""
+    )
+    resolved_id = (
+        account_id if account_id is not None and str(account_id).strip() not in ("", "0")
+        else payload.get("id") or payload.get("account_id")
+    )
+    resolved_cookie = (
+        cookie or payload.get("filePath") or payload.get("cookie_path")
+        or payload.get("cookie") or ""
+    )
+    resolved_name = (
+        account_name or payload.get("userName") or payload.get("name")
+        or payload.get("account") or ""
+    )
+    channel = str(
+        channel_id or payload.get("finderUsername") or payload.get("channelId") or ""
+    ).strip()
+
+    row = _lookup_user_info(
+        resolved_platform, resolved_id, resolved_cookie, resolved_name,
+    )
+    if row is not None:
+        resolved_platform = row.get("type") or resolved_platform
+        resolved_id = row.get("id")
+    key = account_key(resolved_platform, resolved_name, resolved_id, resolved_cookie)
+    if channel and platform_type_number(resolved_platform) == 2:
+        key = f"{key}:channel:{channel}"
+    return key
+
+
+def platform_type_number(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        pass
+    mapped = _PLATFORM_KEYS.get(str(value or "").strip().lower())
+    try:
+        return int(mapped or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _lookup_user_info(
+    platform: Any, account_id: Any, cookie: str, account_name: str,
+) -> dict | None:
+    """按 id → Cookie 文件名 → 昵称解析 ``user_info`` 主键，失败返回 None。"""
+    try:
+        from conf import BASE_DIR
+        db_path = Path(BASE_DIR) / "db" / "database.db"
+        if not db_path.is_file():
+            return None
+        ptype = platform_type_number(platform)
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2)
+        try:
+            conn.row_factory = sqlite3.Row
+            if account_id is not None and str(account_id).strip() not in ("", "0"):
+                try:
+                    row = conn.execute(
+                        "SELECT id,type,filePath,userName FROM user_info WHERE id=?",
+                        (int(account_id),),
+                    ).fetchone()
+                    if row is not None and (not ptype or int(row["type"] or 0) == ptype):
+                        return dict(row)
+                except (TypeError, ValueError):
+                    pass
+            candidates = []
+            for raw in (cookie, account_name):
+                text = str(raw or "").strip()
+                if text:
+                    candidates.extend([text, Path(text.replace("\\", "/")).name])
+            for candidate in dict.fromkeys(c for c in candidates if c):
+                row = conn.execute(
+                    "SELECT id,type,filePath,userName FROM user_info "
+                    "WHERE filePath=? OR substr(filePath, -?)=? ORDER BY id LIMIT 1",
+                    (candidate, len(candidate) + 1, candidate),
+                ).fetchone() if len(candidate) > 3 and ("/" in candidate or candidate.endswith((".json", ".enc"))) else conn.execute(
+                    "SELECT id,type,filePath,userName FROM user_info WHERE userName=? ORDER BY id LIMIT 1",
+                    (candidate,),
+                ).fetchone()
+                if row is not None and (not ptype or int(row["type"] or 0) == ptype):
+                    return dict(row)
+            return None
+        finally:
+            conn.close()
+    except Exception:
+        return None
 
 
 def _db_path() -> Path:
@@ -259,8 +368,21 @@ def _lock_for(key: str) -> threading.Lock:
 
 @contextmanager
 def account_serial(account_key: str, timeout: float = 600.0) -> Iterator[dict]:
-    """同一账号跨线程、跨进程串行。超时抛 RuntimeError。"""
+    """同一账号跨线程、跨进程串行（同线程可重入）。超时抛 RuntimeError。"""
     key = str(account_key or "default").strip() or "default"
+    holding = getattr(_HOLDING, "depths", None)
+    if holding is None:
+        holding = {}
+        _HOLDING.depths = holding
+    if holding.get(key, 0) > 0:
+        holding[key] += 1
+        try:
+            yield {"account": key, "reentrant": True}
+        finally:
+            holding[key] -= 1
+            if holding[key] <= 0:
+                holding.pop(key, None)
+        return
     lock = _lock_for(key)
     deadline = time.monotonic() + max(0.1, float(timeout or 600))
     acquired = lock.acquire(timeout=max(0.1, deadline - time.monotonic()))
@@ -292,6 +414,7 @@ def account_serial(account_key: str, timeout: float = 600.0) -> Iterator[dict]:
         name=f"account-lease-{token[:8]}", daemon=True,
     )
     heartbeat.start()
+    holding[key] = 1
     try:
         # 人类节律：两次动作之间至少间隔 min_interval + 抖动。
         now = time.monotonic()
@@ -301,6 +424,7 @@ def account_serial(account_key: str, timeout: float = 600.0) -> Iterator[dict]:
             time.sleep(wait)
         yield {"account": key, "leaseToken": token}
     finally:
+        holding.pop(key, None)
         stop.set()
         _LAST_ACTION[key] = time.monotonic()
         try:
@@ -316,9 +440,8 @@ def account_serial(account_key: str, timeout: float = 600.0) -> Iterator[dict]:
 def lease_key(account: Any) -> str:
     """从账号字典（``user_info`` 行）生成与发布/保活一致的账号键。"""
     payload = account if isinstance(account, dict) else {}
-    return account_key(
-        payload.get("type"), payload.get("userName"),
-        payload.get("id"), payload.get("filePath") or payload.get("cookie_path"),
+    return account_lock_key(
+        payload.get("type") or payload.get("platform"), payload,
     )
 
 
@@ -332,23 +455,10 @@ def _holding_keys() -> set[str]:
 
 @contextmanager
 def account_lease(target: Any, timeout: float = 600.0) -> Iterator[dict]:
-    """``account_serial`` 的**可重入**包装（按线程）。``target`` 可以是账号字典或键。
-
-    为什么需要可重入：私信/评论这类调用链会"外层函数先拿租约，内层客户端
-    再拿一次"。``account_serial`` 用的是不可重入的 ``threading.Lock``，同一线程
-    第二次获取会直接自锁。这里记住"本线程已持有的键"，重复获取时直接放行。
-    """
+    """``account_serial`` 的可重入包装（按线程）。``target`` 可以是账号字典或键。"""
     key = str(target or "").strip() or "default"
-    holding = _holding_keys()
-    if key in holding:
-        yield {"account": key, "reentrant": True}
-        return
     with account_serial(key, timeout=timeout) as info:
-        holding.add(key)
-        try:
-            yield {**info, "reentrant": False}
-        finally:
-            holding.discard(key)
+        yield {**info, "reentrant": bool(info.get("reentrant", False))}
 
 
 class DatabaseLease:

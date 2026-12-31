@@ -81,6 +81,8 @@ def shared(monkeypatch):
 
 def test_shared_enabled_default_and_flag(shared, monkeypatch):
     monkeypatch.delenv("FLOWOPS_SHARED_BROWSER", raising=False)
+    assert shared.shared_enabled() is False
+    monkeypatch.setenv("FLOWOPS_SHARED_BROWSER", "1")
     assert shared.shared_enabled() is True
     monkeypatch.setenv("FLOWOPS_SHARED_BROWSER", "0")
     assert shared.shared_enabled() is False

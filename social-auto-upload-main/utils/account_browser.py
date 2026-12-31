@@ -52,21 +52,47 @@ _SHARED_CONTEXTS: set[int] = set()
 
 
 def register_context_profile(context: Any, profile: Path) -> None:
-    """登记上下文的 Profile 目录，供超时强杀时反查浏览器进程。"""
+    """登记上下文的 Profile 目录，供超时强杀时反查浏览器进程（包装器同步登记）。"""
+    unwrapped = _unwrap_context(context)
     with _PROFILE_DIRS_GUARD:
         _PROFILE_DIRS[id(context)] = str(profile)
+        _PROFILE_DIRS[id(unwrapped)] = str(profile)
 
 
 def unregister_context_profile(context: Any) -> None:
     """注销上下文的 Profile 目录。"""
+    unwrapped = _unwrap_context(context)
     with _PROFILE_DIRS_GUARD:
         _PROFILE_DIRS.pop(id(context), None)
+        _PROFILE_DIRS.pop(id(unwrapped), None)
+
+
+def _unwrap_context(context: Any) -> Any:
+    seen: set[int] = set()
+    current = context
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        inner = getattr(current, "_context", None)
+        if inner is None or inner is current:
+            break
+        current = inner
+    return current
 
 
 def context_profile_dir(context: Any) -> str:
-    """取出一个上下文登记过的 Profile 目录。"""
+    """取出一个上下文登记过的 Profile 目录（自动解包 _Persistent*Handle）。"""
+    unwrapped = _unwrap_context(context)
     with _PROFILE_DIRS_GUARD:
-        return "" if id(context) in _SHARED_CONTEXTS else _PROFILE_DIRS.get(id(context), "")
+        if id(context) in _SHARED_CONTEXTS or id(unwrapped) in _SHARED_CONTEXTS:
+            return ""
+        return _PROFILE_DIRS.get(id(context), "") or _PROFILE_DIRS.get(id(unwrapped), "")
+
+
+def is_shared_context(context: Any) -> bool:
+    """显式判断是否属于共享分片上下文（只有 True 才允许重启共享池）。"""
+    unwrapped = _unwrap_context(context)
+    with _PROFILE_DIRS_GUARD:
+        return id(context) in _SHARED_CONTEXTS or id(unwrapped) in _SHARED_CONTEXTS
 
 
 def register_shared_context(context: Any) -> None:
@@ -514,6 +540,7 @@ class _PersistentAsyncHandle:
     def __init__(self, context: Any, manager: Any):
         self._context = context
         self._manager = manager
+        self._profile_key = id(context)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._context, name)
@@ -531,6 +558,7 @@ class _PersistentSyncHandle:
     def __init__(self, context: Any, manager: Any):
         self._context = context
         self._manager = manager
+        self._profile_key = id(context)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._context, name)

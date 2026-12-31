@@ -238,70 +238,52 @@ def browser_timeout_profile_lock_wait() -> float:
 
 
 def kill_browser_process(context: Any) -> bool:
-    """强杀卡住的浏览器进程。
-
-    平台读取超时后，后台线程可能还卡在 ``response.json()`` 上，永远走不到
-    ``finally``，Profile 锁也就永远不释放。这时候把 Chrome 进程杀掉，
-    挂起的网络读取会立刻失败，线程就能走到 ``finally`` 释放锁。
-
-    返回是否真的杀掉了进程。
-    """
+    """强杀卡住的浏览器进程：解包包装器，仅共享上下文才重启共享池。"""
     if context is None:
         return False
-
-    killed = False
-    # 共享浏览器上下文没有独立 Profile 目录。超时兜底只能重启整代共享实例：
-    # 让挂在僵死连接上的 context 立刻失败，其他账号稍后重开新实例。
-    try:
-        from utils.account_browser import context_profile_dir
-
-        if context is not None and not context_profile_dir(context):
+    from utils import account_browser
+    unwrapped = account_browser._unwrap_context(context)
+    if account_browser.is_shared_context(context) or account_browser.is_shared_context(unwrapped):
+        try:
             from utils import shared_browser
-
             result = shared_browser.terminate_all()
             return bool(result.get("sync") or result.get("async"))
-    except Exception as exc:
-        logger.debug("共享浏览器超时重启失败: {}", exc)
-
-    # Playwright 由 node driver 拉起 Chrome，Python 侧拿不到进程句柄。
-    # 但 persistent context 的 ``browser`` 仍在，可以尝试走它自己的关闭路径。
-    browser = getattr(context, "browser", None)
-    if browser is not None:
-        for method in ("_kill_process", "kill"):
-            action = getattr(browser, method, None)
-            if callable(action):
-                try:
-                    action()
-                    killed = True
-                    logger.warning("已强杀卡住的浏览器进程以释放账号 Profile 锁")
-                except Exception:
-                    continue
-                break
-
-    # 兜底：按浏览器 Profile 目录反查 Chrome 进程（Windows / Linux）。
-    profile = _context_profile_dir(context)
+        except Exception as exc:
+            logger.warning("共享浏览器超时重启失败: {}", exc)
+            return False
+    profile = _context_profile_dir(context) or _context_profile_dir(unwrapped)
     if profile:
-        killed = _kill_chrome_by_profile(profile) or killed
-    return killed
+        return bool(_kill_chrome_by_profile(profile))
+    logger.warning("kill_browser_process：上下文无 Profile 登记且未标记共享，拒绝重启共享池")
+    browser = getattr(unwrapped, "browser", None) or getattr(context, "browser", None)
+    if browser is not None:
+        close = getattr(browser, "close", None)
+        if callable(close):
+            try:
+                close_async_resource(close, label="超时关闭未归属浏览器")
+                return True
+            except Exception:
+                return False
+    return False
 
 
 def _context_profile_dir(context: Any) -> str:
-    """尽力取出一个 persistent context 的用户数据目录。"""
-    for source in (context, getattr(context, "browser", None)):
+    """尽力取出一个 persistent context 的用户数据目录（兼容包装器）。"""
+    try:
+        from utils.account_browser import context_profile_dir
+        registered = context_profile_dir(context)
+        if registered:
+            return registered
+    except Exception:
+        pass
+    for source in (context, getattr(context, "_context", None), getattr(context, "browser", None)):
         if source is None:
             continue
         for attribute in ("_user_data_dir", "userDataDir", "_userDataDir"):
             value = getattr(source, attribute, None)
             if value:
                 return str(value)
-    # 兜底：问 account_browser 的登记表。
-    try:
-        from utils.account_browser import context_profile_dir
-
-        return context_profile_dir(context)
-    except Exception:
-        return ""
-
+    return ""
 
 def _kill_chrome_by_profile(profile_dir: str) -> bool:
     """按 ``--user-data-dir`` 反查并杀掉对应的 Chrome 进程。"""

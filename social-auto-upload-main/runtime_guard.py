@@ -216,8 +216,11 @@ def beat(name: str, ok: bool = True, error: str = "", detail: str = "") -> None:
             task = _Task(str(name or "").strip())
             _tasks[task.name] = task
         task.beat_at = now
-        if task.thread is None:
-            task.thread = threading.current_thread()
+        current = threading.current_thread()
+        # 只绑定一次（或原绑定线程已死亡时）绑定当前线程，避免多 worker 共用心跳名时
+        # 每次心跳都把 task.thread 改成不同 worker，导致线程状态判断来回漂移。
+        if task.thread is None or not task.thread.is_alive():
+            task.thread = current
             task.started_at = now
         if ok:
             task.ok_at = now
@@ -254,7 +257,11 @@ def is_current(name: str, generation: int) -> bool:
 # ---------------------------------------------------------------- 巡检
 
 def _restart(task: _Task, reason: str) -> None:
-    """尝试重启一个任务。失败只记录，不抛。"""
+    """尝试重启一个任务。失败只记录，不抛。
+
+    必须先递增代际再启动新线程：新线程第一行读取 current_generation()
+    时拿到的就是新代际；若先启动后递增，新线程读到旧代际会在第一圈末尾自杀。
+    """
     if task.launcher is None:
         logger.error("后台任务 {} {}，且没有重启器，需要人工介入", task.name, reason)
         return
@@ -271,17 +278,48 @@ def _restart(task: _Task, reason: str) -> None:
         return
     task.restart_at = now
     task.restarts += 1
+    # 先作废旧代际，再启动新线程。旧线程若在阻塞后恢复，is_current 判定为 False 会退出。
+    with _guard:
+        task.generation += 1
+    old_thread = task.thread
     logger.warning(
         "后台任务 {} {}，第 {} 次重启（退避 {}s 已过）",
         task.name, reason, task.restarts, int(backoff),
     )
     try:
-        task.launcher()
+        # 优先传入新代际供 launcher 显式使用；不支持该参数的 launcher 回退无参调用。
+        try:
+            import inspect
+            params = inspect.signature(task.launcher).parameters
+            accepts_generation = "generation" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_generation = False
+        if accepts_generation:
+            result = task.launcher(generation=task.generation)
+        else:
+            result = task.launcher()
+        # launcher 若返回线程或列表线程，绑定到本任务；否则保留 bind_thread 写入的值。
+        new_thread = None
+        if isinstance(result, threading.Thread):
+            new_thread = result
+        elif isinstance(result, (list, tuple)):
+            new_thread = next(
+                (item for item in result if isinstance(item, threading.Thread)), None,
+            )
+        with _guard:
+            if new_thread is not None:
+                task.thread = new_thread
+            elif task.thread is old_thread:
+                # 老线程已死或即将退出，不能继续拿它判存活；改为按心跳判活。
+                if old_thread is None or not old_thread.is_alive():
+                    task.thread = None
+        _watchdog_state["actions"] += 1
     except Exception as exc:
         logger.exception("后台任务 {} 重启失败：{}", task.name, exc)
         task.error = f"重启失败：{exc}"[:300]
         return
-    _watchdog_state["actions"] += 1
 
 
 def check_once() -> list[dict[str, Any]]:
@@ -298,7 +336,6 @@ def check_once() -> list[dict[str, Any]]:
             task.stalled = True
             actions.append({"name": task.name, "action": "restart", "reason": "线程已退出"})
             _restart(task, "线程已退出")
-            task.generation += 1
             continue
         if stale:
             # 线程还在但心跳停了：通常是阻塞在网络等待上（平台不响应、
@@ -311,7 +348,6 @@ def check_once() -> list[dict[str, Any]]:
             task.stalled = True
             actions.append({"name": task.name, "action": "restart", "reason": f"心跳停滞 {age}s"})
             _restart(task, f"心跳停滞 {age:.0f}s")
-            task.generation += 1
     _watchdog_state["ticks"] += 1
     _watchdog_state["last_tick_at"] = now
     return actions

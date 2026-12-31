@@ -18,8 +18,8 @@ storage_state，``hydrate_context`` 只是把它播种进 persistent profile。
 * 指纹：``add_init_script`` 是 per-context 的 JS 注入，各账号互不串扰
 * UA / viewport / locale / timezone：``new_context`` 逐项传入
 
-内存：一个 Chromium 基础进程 ~250MB，每个 context 增量 ~30-50MB（共享渲染
-进程），10 个账号 ≈ 650MB，对比现在 3.5GB。
+注意：Playwright Browser 绑定创建它的事件循环，不能跨 asyncio.run / 临时线程 loop
+复用。默认关闭共享实例；只有固定常驻 loop 或同步同 loop 场景才显式开启。
 
 **取舍**：
 
@@ -32,7 +32,7 @@ storage_state，``hydrate_context`` 只是把它播种进 persistent profile。
 * 一个分片崩溃只波及该分片上的 context。账号按 Cookie 文件路径稳定哈希到
   分片；``get_browser`` 每次用 ``is_connected()`` 探活，崩溃后自动重建。
 
-**开关**：``FLOWOPS_SHARED_BROWSER``（默认开，``0``/``off`` 回退到
+**开关**：FLOWOPS_SHARED_BROWSER（默认关闭 0，显式设为 1 才开启；
 一账号一进程的 persistent 模式）。登录需要可见窗口（``headless=False``），
 仍走 persistent，不走共享分片。``FLOWOPS_SHARED_BROWSER_SHARDS`` 控制
 每进程的分片数（默认 2，范围 1-16）。
@@ -53,7 +53,7 @@ from utils import browser_timeout
 
 
 def shared_enabled() -> bool:
-    raw = str(os.environ.get("FLOWOPS_SHARED_BROWSER", "1")).strip().lower()
+    raw = str(os.environ.get("FLOWOPS_SHARED_BROWSER", "0")).strip().lower()
     return raw not in ("0", "off", "false", "no")
 
 

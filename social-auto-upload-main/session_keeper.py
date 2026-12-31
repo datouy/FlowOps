@@ -47,7 +47,7 @@ import session_ledger
 import session_probe
 from conf import BASE_DIR
 from db_utils import connect
-from utils.account_serial import account_key, account_serial
+from utils.account_serial import account_lock_key, account_serial
 
 # 平台 → 基线小时数
 BASE_HOURS = {1: 24.0, 2: 30.0, 3: 36.0, 4: 48.0, 5: 48.0, 6: 48.0,
@@ -428,7 +428,7 @@ async def touch_account(account: dict, *, probe: Any = None) -> dict[str, Any]:
         return payload
 
     lease = _Lease(
-        account_key(platform, account.get("userName"), account_id, account.get("filePath")),
+        account_lock_key(platform, account),
         timeout=_env_float("FLOWOPS_KEEPER_LEASE_TIMEOUT", 240.0),
     )
     try:
@@ -717,6 +717,8 @@ def _supervise() -> None:
         )
     except Exception:
         logger.debug("保活循环未能登记到 runtime_guard，将独立运行")
+    if runtime_guard is not None:
+        runtime_guard.bind_thread('account-keeper', threading.current_thread())
     while not _SUPERVISOR_STOP.wait(poll_seconds()):
         try:
             run_keeper_once()
@@ -729,10 +731,8 @@ def _supervise() -> None:
 
 
 def restart_keeper() -> None:
-    """看门狗用：线程意外退出后重新拉起。"""
-    global _SUPERVISOR
-    with _STATE_LOCK:
-        _SUPERVISOR = None
+    """看门狗用：先停掉旧 supervisor 并发出停止事件，再启动新代，避免保活线程越积越多。"""
+    stop_keeper()
     start_keeper()
 
 
