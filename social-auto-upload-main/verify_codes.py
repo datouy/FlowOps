@@ -1,58 +1,79 @@
 # -*- coding: utf-8 -*-
-"""短信验证码桥接：发布线程等待验证码，网页发布界面负责输入。"""
+"""短信验证码桥接：SQLite 持久化，Web 进程与 Executor 进程跨进程共享。"""
+from __future__ import annotations
+
 import os
 import threading
 import time
 import uuid
+from pathlib import Path
+
+from db_utils import connect
 
 MAX_REQUEST_AGE_SECONDS = 30 * 60
-# 终态记录（resolved/cancelled）的保留时长：足够前端读到最终状态，
-# 又不会让 _requests/_events 无限增长。
 TERMINAL_RETENTION_SECONDS = 15 * 60
-# 硬上限，防止极端情况下（大量并发任务）字典无限膨胀。
-MAX_TRACKED_REQUESTS = 200
 
 _lock = threading.Lock()
-_requests = {}
-_events = {}
+_events: dict[str, threading.Event] = {}
 _context = threading.local()
+_schema_ready: set[str] = set()
+_PUBLIC_KEYS = (
+    "id", "job_id", "title", "file_name", "platform", "account_file",
+    "account_name", "status", "message", "error", "resend_requested",
+    "created_at", "updated_at",
+)
 
 
-def _prune_locked(now: float) -> int:
-    """清理已终结或过期的验证码请求，返回清理条数。
+def _db_path() -> Path:
+    configured = str(os.environ.get("FLOWOPS_VERIFY_DB") or "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    import publish_jobs
 
-    必须在持有 _lock 时调用。历史版本只往 _requests/_events 里写、从不删，
-    每次发布任务要验证码就新增一条记录 + 一个 threading.Event，长跑服务
-    会无限增长内存；create_request 的去重扫描也随之退化成 O(n)。
-    """
-    removed = 0
-    # 1) 超过保留期的终态记录直接丢弃
-    for request_id in [
-        rid for rid, item in _requests.items()
-        if item.get("status") in ("resolved", "cancelled")
-        and now - float(item.get("updated_at") or 0) > TERMINAL_RETENTION_SECONDS
-    ]:
-        _requests.pop(request_id, None)
-        _events.pop(request_id, None)
-        removed += 1
-    # 2) 超过最大请求年龄的记录（连 pending 也没人管了）一并丢弃
-    for request_id in [
-        rid for rid, item in _requests.items()
-        if now - float(item.get("updated_at") or 0) > MAX_REQUEST_AGE_SECONDS
-    ]:
-        _requests.pop(request_id, None)
-        _events.pop(request_id, None)
-        removed += 1
-    # 3) 仍然超量时，从最旧的一条开始丢，避免内存无上限增长
-    if len(_requests) > MAX_TRACKED_REQUESTS:
-        oldest = sorted(
-            _requests.items(), key=lambda kv: float(kv[1].get("created_at") or 0)
-        )
-        for request_id, _item in oldest[:len(_requests) - MAX_TRACKED_REQUESTS]:
-            _requests.pop(request_id, None)
-            _events.pop(request_id, None)
-            removed += 1
-    return removed
+    return Path(publish_jobs.DB)
+
+
+def _conn():
+    path = _db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = connect(path, timeout=15)
+    key = str(path)
+    if key not in _schema_ready:
+        conn.execute("""CREATE TABLE IF NOT EXISTS verify_requests (
+            id TEXT PRIMARY KEY, job_id INTEGER, title TEXT DEFAULT "",
+            file_name TEXT DEFAULT "", platform TEXT DEFAULT "",
+            account_file TEXT DEFAULT "", account_name TEXT DEFAULT "",
+            status TEXT DEFAULT "pending", message TEXT DEFAULT "",
+            error TEXT DEFAULT "", code TEXT DEFAULT "",
+            resend_requested INTEGER DEFAULT 0, created_at REAL DEFAULT 0, updated_at REAL DEFAULT 0
+        )""".replace(chr(34)*2, "''").replace(chr(34), "'"))
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_verify_status_created ON verify_requests(status, created_at)")
+        conn.commit()
+        _schema_ready.add(key)
+    return conn
+
+
+def _snapshot(row) -> dict | None:
+    if row is None:
+        return None
+    d = dict(row)
+    out = {k: d.get(k) for k in _PUBLIC_KEYS}
+    out["resend_requested"] = bool(d.get("resend_requested"))
+    return out
+
+
+def _get_row(conn, request_id: str):
+    return conn.execute("SELECT * FROM verify_requests WHERE id=?", (str(request_id or ""),)).fetchone()
+
+
+def _prune_expired_conn(conn, now: float) -> None:
+    cutoff_terminal = now - TERMINAL_RETENTION_SECONDS
+    cutoff_any = now - MAX_REQUEST_AGE_SECONDS
+    conn.execute(
+        "DELETE FROM verify_requests WHERE (status IN ('resolved','cancelled') AND updated_at < ?) OR updated_at < ?",
+        (cutoff_terminal, cutoff_any),
+    )
+    conn.commit()
 
 
 def set_job_context(job_id=None, title="", platform="", file_name=""):
@@ -83,144 +104,147 @@ def _job_context():
     }
 
 
-def _snapshot(request):
-    return {key: value for key, value in request.items() if key != "code"}
-
-
 def create_request(platform="", account_file="", account_name=""):
-    """Create (or reuse) a verification request for the current worker thread."""
     now = time.time()
-    context = _job_context()
+    ctx = _job_context()
     account_file = str(account_file or "")
     with _lock:
-        _prune_locked(now)
-        for request in _requests.values():
-            if (
-                request["status"] in ("pending", "verifying")
-                and request.get("job_id") == context["job_id"]
-                and request.get("account_file") == account_file
-                and now - request["updated_at"] < MAX_REQUEST_AGE_SECONDS
-            ):
-                return _snapshot(request)
-
-        request_id = uuid.uuid4().hex
-        request = {
-            "id": request_id,
-            "job_id": context["job_id"],
-            "title": context["title"],
-            "file_name": context["file_name"],
-            "platform": platform or context["platform"] or "抖音",
-            "account_file": account_file,
-            "account_name": account_name or "",
-            "status": "pending",
-            "message": "平台要求短信验证，请查看手机短信并输入验证码",
-            "error": "",
-            "resend_requested": False,
-            "created_at": now,
-            "updated_at": now,
-        }
-        _requests[request_id] = request
+        with _conn() as conn:
+            _prune_expired_conn(conn, now)
+            existing = conn.execute(
+                "SELECT * FROM verify_requests WHERE status IN ('pending','submitted','verifying') "
+                "AND COALESCE(job_id,0)=COALESCE(?,0) AND account_file=? AND updated_at>? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (ctx["job_id"], account_file, now - MAX_REQUEST_AGE_SECONDS),
+            ).fetchone()
+            if existing is not None:
+                _events.setdefault(existing["id"], threading.Event())
+                return _snapshot(existing)
+            request_id = uuid.uuid4().hex
+            conn.execute(
+                "INSERT INTO verify_requests (id,job_id,title,file_name,platform,account_file,account_name,"
+                "status,message,error,code,resend_requested,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (request_id, ctx["job_id"], ctx["title"], ctx["file_name"],
+                 platform or ctx["platform"] or "抖音", account_file, account_name or "",
+                 "pending", "平台要求短信验证，请查看手机短信并输入验证码", "", "", 0, now, now),
+            )
+            conn.commit()
+            row = _get_row(conn, request_id)
         _events[request_id] = threading.Event()
-        return _snapshot(request)
+        return _snapshot(row)
 
 
 def latest_pending():
-    """Return the oldest unresolved request, if any."""
+    now = time.time()
     with _lock:
-        _prune_locked(time.time())
-        pending = [request for request in _requests.values() if request["status"] == "pending"]
-        if not pending:
-            return None
-        pending.sort(key=lambda item: item["created_at"])
-        return _snapshot(pending[0])
+        with _conn() as conn:
+            _prune_expired_conn(conn, now)
+            row = conn.execute(
+                "SELECT * FROM verify_requests WHERE status=? AND updated_at>? ORDER BY created_at ASC LIMIT 1",
+                ("pending", now - MAX_REQUEST_AGE_SECONDS),
+            ).fetchone()
+            return _snapshot(row)
+
+
+def get_request(request_id: str) -> dict | None:
+    with _conn() as conn:
+        return _snapshot(_get_row(conn, request_id))
 
 
 def prune_expired() -> int:
-    """对外暴露的清理入口（供后台定时任务调用）。"""
-    with _lock:
-        return _prune_locked(time.time())
+    now = time.time()
+    with _lock, _conn() as conn:
+        before = conn.execute("SELECT COUNT(*) FROM verify_requests").fetchone()[0]
+        _prune_expired_conn(conn, now)
+        after = conn.execute("SELECT COUNT(*) FROM verify_requests").fetchone()[0]
+        return max(0, int(before) - int(after))
 
 
 def submit_code(request_id, code):
+    now = time.time()
     with _lock:
-        request = _requests.get(request_id)
-        if not request:
-            return False, "验证码请求不存在或已结束"
-        if request["status"] != "pending":
-            return False, "该验证码请求已处理，请等待最新弹窗"
-        request["code"] = code
-        request["status"] = "submitted"
-        request["error"] = ""
-        request["updated_at"] = time.time()
-        event = _events.get(request_id)
-    if event:
-        event.set()
-    return True, ""
+        with _conn() as conn:
+            row = _get_row(conn, request_id)
+            if row is None:
+                return False, "验证码请求不存在或已结束"
+            if row["status"] != "pending":
+                return False, "该验证码请求已处理，请等待最新弹窗"
+            cur = conn.execute(
+                "UPDATE verify_requests SET code=?, status='submitted', error='', updated_at=? WHERE id=? AND status='pending'",
+                (str(code or ""), now, str(request_id)),
+            )
+            conn.commit()
+            if not cur.rowcount:
+                return False, "该验证码请求已处理"
+        event = _events.get(str(request_id))
+        if event is not None:
+            event.set()
+        return True, ""
 
 
 def poll_code(request_id):
-    """Consume a submitted code. Called by the publishing worker."""
     with _lock:
-        request = _requests.get(request_id)
-        if not request:
-            return ""
-        if request["status"] != "submitted":
-            return ""
-        code = request.get("code") or ""
-        request["code"] = ""
-        request["status"] = "verifying"
-        request["updated_at"] = time.time()
-        return code
+        with _conn() as conn:
+            row = _get_row(conn, request_id)
+            if row is None or row["status"] != "submitted":
+                return ""
+            code = str(row["code"] or "")
+            cur = conn.execute(
+                "UPDATE verify_requests SET code='', status='verifying', updated_at=? WHERE id=? AND status='submitted'",
+                (time.time(), str(request_id)),
+            )
+            conn.commit()
+            return code if cur.rowcount else ""
 
 
 def report_result(request_id, success, error=""):
-    with _lock:
-        request = _requests.get(request_id)
-        if not request:
-            return
-        now = time.time()
-        request["updated_at"] = now
+    now = time.time()
+    with _lock, _conn() as conn:
         if success:
-            request["status"] = "resolved"
-            request["error"] = ""
+            conn.execute(
+                "UPDATE verify_requests SET status='resolved', code='', error='', resend_requested=0, updated_at=? WHERE id=?",
+                (now, str(request_id)),
+            )
         else:
-            request["status"] = "pending"
-            request["error"] = error or "验证码验证失败，请重新输入"
-            request["resend_requested"] = True
+            conn.execute(
+                "UPDATE verify_requests SET status='pending', code='', error=?, resend_requested=1, updated_at=? WHERE id=?",
+                (error or "验证码验证失败，请重新输入", now, str(request_id)),
+            )
+        conn.commit()
 
 
 def request_resend(request_id):
-    with _lock:
-        request = _requests.get(request_id)
-        if not request:
+    with _lock, _conn() as conn:
+        row = _get_row(conn, request_id)
+        if row is None:
             return False, "验证码请求不存在或已结束"
-        if request["status"] != "pending":
+        if row["status"] != "pending":
             return False, "当前无需重新发送验证码"
-        request["resend_requested"] = True
-        request["error"] = ""
-        request["updated_at"] = time.time()
+        conn.execute(
+            "UPDATE verify_requests SET resend_requested=1, error='', updated_at=? WHERE id=? AND status='pending'",
+            (time.time(), str(request_id)),
+        )
+        conn.commit()
         return True, ""
 
 
 def consume_resend(request_id):
-    with _lock:
-        request = _requests.get(request_id)
-        if not request or not request.get("resend_requested"):
-            return False
-        request["resend_requested"] = False
-        return True
+    with _lock, _conn() as conn:
+        cur = conn.execute(
+            "UPDATE verify_requests SET resend_requested=0, updated_at=? WHERE id=? AND resend_requested=1",
+            (time.time(), str(request_id)),
+        )
+        conn.commit()
+        return bool(cur.rowcount)
 
 
 def cancel_job_requests(job_id, reason=""):
-    """Close any outstanding request once its publishing job stops running."""
     if job_id is None:
         return
-    with _lock:
-        for request in _requests.values():
-            if request.get("job_id") != job_id:
-                continue
-            if request["status"] in ("resolved", "cancelled"):
-                continue
-            request["status"] = "cancelled"
-            request["error"] = reason or request.get("error") or ""
-            request["updated_at"] = time.time()
+    now = time.time()
+    with _lock, _conn() as conn:
+        conn.execute(
+            "UPDATE verify_requests SET status='cancelled', error=COALESCE(NULLIF(?,''), error), updated_at=? WHERE job_id=? AND status NOT IN ('resolved','cancelled')",
+            (str(reason or ""), now, job_id),
+        )
+        conn.commit()

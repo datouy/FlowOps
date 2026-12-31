@@ -46,7 +46,7 @@ def run_ai_pack(params, progress, cancelled):
 def run_account_check(params, progress, cancelled):
     from account_store import get_store
     from myUtils.auth import check_cookies_concurrently
-    from utils.account_serial import account_key
+    from utils.account_serial import account_lock_key
     import account_safety
 
     base_dir = Path(str(params.get("baseDir")))
@@ -94,12 +94,7 @@ def run_account_check(params, progress, cancelled):
                 platform_type,
                 cookie_name,
                 item,
-                account_key(
-                    platform_type,
-                    live_account.get("name") or item.get("name"),
-                    account_id,
-                    cookie_name,
-                ),
+                account_lock_key(platform_type, live_account),
             ))
         if not pending:
             progress(int(len(results) * 100 / total), "账号检查中")
@@ -168,7 +163,7 @@ def run_dm_reply(params, progress, cancelled):
         result = dm_ops._manual_reply_payload(
             int(params.get("contactId") or 0),
             str(params.get("text") or ""),
-            guard=False,
+            guard=True,
         )
     if cancelled():
         raise task_jobs.TaskCancelled()
@@ -195,7 +190,12 @@ def _dm_reply_terminal(task, terminal_status, error):
 
     否则前端永远显示「发送中」——deliveryText('pending') === '发送中'。
     """
-    if terminal_status == "success":
+    if terminal_status in ("success", "uncertain"):
+        if terminal_status == "uncertain":
+            out_id = _outbound_id_of(task)
+            if out_id > 0:
+                import dm_ops
+                dm_ops.mark_outbound_uncertain(out_id, error or "发送结果未知，请人工到平台核对")
         return
     out_id = _outbound_id_of(task)
     if out_id <= 0:
@@ -207,7 +207,12 @@ def _dm_reply_terminal(task, terminal_status, error):
 
 @task_jobs.terminal_hook("dm.media")
 def _dm_media_terminal(task, terminal_status, error):
-    if terminal_status == "success":
+    if terminal_status in ("success", "uncertain"):
+        if terminal_status == "uncertain":
+            out_id = _outbound_id_of(task)
+            if out_id > 0:
+                import dm_ops
+                dm_ops.mark_outbound_uncertain(out_id, error or "发送结果未知，请人工到平台核对")
         return
     out_id = _outbound_id_of(task)
     if out_id <= 0:
@@ -227,7 +232,7 @@ def run_dm_media(params, progress, cancelled):
     result = dm_ops._manual_reply_media_payload(
         int(params.get("contactId") or 0),
         str(params.get("file") or ""),
-        guard=False,
+        guard=True,
     )
     if cancelled():
         raise task_jobs.TaskCancelled()
@@ -244,7 +249,7 @@ def run_dm_ai_draft(params, progress, cancelled):
     progress(10, "正在生成回复草稿")
     result = dm_ops._ai_draft_payload(
         int(params.get("contactId") or 0),
-        guard=False,
+        guard=True,
     )
     if cancelled():
         raise task_jobs.TaskCancelled()

@@ -1,29 +1,45 @@
 # -*- coding: utf-8 -*-
-"""Standalone publish executor process.
-
-Run this beside the web process with ``FLOWOPS_PROCESS_ROLE=web`` on the web
-container. The executor owns publish workers, schedule scanning, post-submit
-tracking, lease recovery and account patrol. SQLite remains the task source of
-truth; no HTTP request stays open while a browser publishes.
-"""
+"""Standalone publish executor process: owns all platform browser automation."""
 from __future__ import annotations
 
 import os
-
-import conf_bootstrap  # noqa: F401 - 首次运行自动从 conf.example.py 生成 conf.py
-
+import shutil
 import signal
+import subprocess
 import threading
+import time
+
+import conf_bootstrap  # noqa: F401
 
 from loguru import logger
 
 os.environ["FLOWOPS_PROCESS_ROLE"] = "executor"
+os.environ.setdefault("FLOWOPS_BACKEND", "1")
 
 import publish_jobs  # noqa: E402
-import runtime_guard  # noqa: E402
+
+
+def ensure_xvfb() -> subprocess.Popen | None:
+    """Linux 无 DISPLAY 时自动拉起 Xvfb :99 并注入 DISPLAY。"""
+    if os.name == "nt" or str(os.environ.get("DISPLAY") or "").strip():
+        return None
+    xvfb_bin = shutil.which("Xvfb")
+    if not xvfb_bin:
+        logger.warning("未找到 Xvfb 且未设置 DISPLAY，非 headless 浏览器动作可能失败")
+        return None
+    display = os.environ.get("FLOWOPS_XVFB_DISPLAY", ":99")
+    proc = subprocess.Popen(
+        [xvfb_bin, display, "-screen", "0", "1440x1000x24", "-nolisten", "tcp"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    os.environ["DISPLAY"] = display
+    time.sleep(1.0)
+    logger.info("Executor 已启动 Xvfb {}（PID={}）", display, proc.pid)
+    return proc
 
 
 def main() -> int:
+    ensure_xvfb()
     stop = threading.Event()
 
     def _request_stop(*_args):
@@ -38,38 +54,12 @@ def main() -> int:
         except (OSError, ValueError):
             continue
 
-    runtime_guard.register(
-        "publish-dispatcher", description="跨进程待发布任务分发",
-        interval=10, launcher=publish_jobs.restart_publish_runtime,
-    )
-    runtime_guard.register(
-        "publish-scheduler", description="发布调度扫描（本地定时触发器）",
-        interval=20, launcher=publish_jobs.restart_publish_runtime,
-    )
-    runtime_guard.register(
-        "publish-tracker", description="发布后状态追踪与回填",
-        interval=60, launcher=publish_jobs.restart_publish_runtime,
-    )
-    runtime_guard.register(
-        "account-patrol", description="账号登录态巡检",
-        interval=12 * 3600, launcher=publish_jobs.restart_patrol,
-    )
-    runtime_guard.register(
-        "account-keeper", description="账号会话保活触达",
-        interval=1800, launcher=publish_jobs.restart_keeper,
-    )
-
-    publish_jobs.backfill_scheduled_items()
-    publish_jobs.recover_pending_jobs()
-    publish_jobs.start_publish_runtime()
-    publish_jobs.start_patrol()
-    publish_jobs.start_keeper()
-    runtime_guard.start_watchdog()
+    import sau_backend
+    sau_backend._start_background_tasks()
 
     logger.info(
-        "FlowOps 独立发布执行器已启动：executor={} workers={}",
-        publish_jobs.EXECUTOR_ID,
-        os.environ.get("FLOWOPS_PUBLISH_WORKERS", "2"),
+        "FlowOps 独立执行器已启动：executor={} workers={}（含保活/私信/评论/同步/发布）",
+        publish_jobs.EXECUTOR_ID, os.environ.get("FLOWOPS_PUBLISH_WORKERS", "2"),
     )
     try:
         while not stop.wait(1.0):
@@ -78,7 +68,7 @@ def main() -> int:
         pass
     finally:
         publish_jobs.unregister_executor()
-        logger.info("FlowOps 独立发布执行器已停止")
+        logger.info("FlowOps 独立执行器已停止")
     return 0
 
 

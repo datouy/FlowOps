@@ -442,9 +442,19 @@ def token_ok(candidate: str) -> bool:
 
 
 def access_allowed(method: str, path: str, headers, args) -> bool:
-    """判断一次请求是否可以通过访问令牌校验。"""
-    if (not ACCESS_TOKEN and not TOKENS_FILE and not PERSONAL_AUTH
-            and not password_gate_enabled()):
+    """判断一次请求是否可以通过访问令牌校验。
+
+    零鉴权模式下额外检查 HTTP Host：非回环 Host（例如局域网设备直接访问本机 IP
+    或经过非回环代理转发）必须携带有效令牌，防止免登录被局域网直接绕过。
+    """
+    if zero_auth_configured():
+        host_header = ""
+        try:
+            host_header = headers.get("Host", "")
+        except AttributeError:
+            host_header = ""
+        if host_header and not is_loopback_request_host(host_header):
+            return False
         return True
     if str(method or "").upper() == "OPTIONS" or is_public_path(path):
         return True
@@ -452,7 +462,31 @@ def access_allowed(method: str, path: str, headers, args) -> bool:
 
 
 def is_loopback_host(host: str) -> bool:
-    return str(host or "").strip().lower() in ("127.0.0.1", "localhost", "::1")
+    import ipaddress
+    text = str(host or "").strip().strip("[]").lower()
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def is_loopback_request_host(host_header: str) -> bool:
+    """解析 HTTP Host 头（可带端口，含 IPv6 方括号）并判断是否回环地址。"""
+    from urllib.parse import urlsplit
+    raw = str(host_header or "").strip()
+    if not raw:
+        return False
+    try:
+        hostname = urlsplit(f"//{raw}").hostname or ""
+    except ValueError:
+        return False
+    return is_loopback_host(hostname)
+
+
+def zero_auth_configured() -> bool:
+    return not (ACCESS_TOKEN or TOKENS_FILE or PERSONAL_AUTH or password_gate_enabled())
 
 
 def authorization_status() -> dict:

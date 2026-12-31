@@ -177,6 +177,8 @@ def contact_out_of_scope(contact: dict) -> bool:
     except Exception:
         return False
     try:
+        if not access_scope.has_permission(runtime_config.PERM_MESSAGE_OPERATE):
+            return True
         if access_scope.unrestricted():
             return False
         return not access_scope.dm_account_in_scope(platform, account)
@@ -1801,24 +1803,14 @@ def _deliver_lease_timeout() -> float:
 
 
 def _deliver_outbound(out_id: int, payload: dict, settings: dict) -> dict:
-    # P0-3：私信发送同样走同账号全局串行 + 人类节律，与发布腿统一入口。
-    # key 统一为 account:<账号标识>，与 publish_jobs/comment_ops 同一命名空间，
-    # 否则三条腿各玩各的，串行等于没做。
-    try:
-        from utils.account_serial import account_key, account_lease
-        _acct = str(payload.get("account") or payload.get("cookie") or "unknown")
-        # Use the re-entrant wrapper: platform_reply takes the same account
-        # lease internally.  Using account_serial here would deadlock on the
-        # second acquisition in the same worker thread.
-        _serial_ctx = account_lease(
-            account_key(payload.get("platform"), _acct, payload.get("account_id"), payload.get("cookie")),
-            timeout=_deliver_lease_timeout(),
-        )
-    except Exception:
-        _serial_ctx = None
-    if _serial_ctx is None:
-        return _deliver_outbound_inner(out_id, payload, settings)
-    with _serial_ctx:
+    from utils.account_serial import account_lease, account_lock_key
+    _acct_key = account_lock_key(
+        payload.get('platform'),
+        account_id=payload.get('account_id'),
+        account_name=str(payload.get('account') or ''),
+        cookie=str(payload.get('cookie') or ''),
+    )
+    with account_lease(_acct_key, timeout=_deliver_lease_timeout()):
         return _deliver_outbound_inner(out_id, payload, settings)
 
 
@@ -2051,17 +2043,14 @@ def _duplicate_replayed_douyin_history(c, item: dict, platform: str, account: st
     row = c.execute("""SELECT * FROM messages
         WHERE platform=? AND account=? AND external_user_id=? AND direction=?
           AND content=? AND COALESCE(media_type,'')=? AND COALESCE(media_url,'')=?
-          AND COALESCE(sent_at,created_at)>=datetime('now','-30 days')
+          AND COALESCE(sent_at,created_at)>=datetime('now','localtime','-30 days')
           AND (((source_content LIKE '抖音创作者中心聊天记录%'
                  OR source_content LIKE '抖音创作者中心私信同步%')
                 AND COALESCE(sent_at,created_at)>=datetime(?,'-15 minutes')
-                AND COALESCE(sent_at,created_at)<=datetime(?,'+15 minutes'))
-            OR (direction='outbound' AND COALESCE(external_message_id,'')=''
-                AND COALESCE(sent_at,created_at)>=datetime(?,'-30 minutes')
-                AND COALESCE(sent_at,created_at)<=datetime(?,'+30 minutes')))
+                AND COALESCE(sent_at,created_at)<=datetime(?,'+15 minutes')))
         ORDER BY id DESC LIMIT 1""", (
         platform, account, external_user_id, direction, content, media_type, media_url,
-        sent_at, sent_at, sent_at, sent_at,
+        sent_at, sent_at,
     )).fetchone()
     return dict(row) if row else None
 
@@ -3389,6 +3378,29 @@ def mark_outbound_failed(out_id: int, reason: str) -> bool:
     return True
 
 
+def mark_outbound_uncertain(out_id: int, reason: str) -> bool:
+    """发送结果未知（超时/异常可能已发出）：标为 uncertain，既不判失败也不自动重发。"""
+    out_id = int(out_id or 0)
+    if out_id <= 0:
+        return False
+    reason = _clean(reason, 300) or '发送结果未知，请人工到平台核对是否已收到'
+    with get_conn() as c:
+        row = c.execute(
+            "SELECT delivery_status FROM messages WHERE id=? AND direction='outbound'", (out_id,),
+        ).fetchone()
+        if not row or str(row['delivery_status'] or '') in ('sent', 'failed'):
+            return False
+        c.execute("UPDATE messages SET delivery_status='uncertain', delivery_error=? WHERE id=?", (reason, out_id))
+        try:
+            c.execute(
+                "UPDATE dm_reply_logs SET status='uncertain',reason=? WHERE outbound_message_id=?",
+                (reason, out_id),
+            )
+        except Exception:
+            pass
+    return True
+
+
 def _active_outbound_ids() -> set[int]:
     """还在排队/执行中的私信任务对应的 outbound 消息 id。"""
     try:
@@ -3401,7 +3413,7 @@ def _active_outbound_ids() -> set[int]:
     try:
         rows = conn.execute(
             "SELECT params_json FROM async_task_jobs WHERE kind IN ('dm.reply','dm.media') "
-            "AND status IN ('pending','running')"
+            "AND status IN ('pending','running','uncertain')"
         ).fetchall()
         for row in rows:
             try:

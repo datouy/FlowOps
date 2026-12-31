@@ -28,7 +28,9 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 from urllib.parse import unquote, urlsplit
 
-from flask import g, has_app_context, jsonify
+from contextlib import contextmanager
+import threading
+from flask import g, has_app_context, has_request_context, jsonify
 
 import conf
 import runtime_config
@@ -50,10 +52,47 @@ _FILE_KEYS = ("filePath", "cookie_path", "cookie")
 # ---------------------------------------------------------------- 身份
 
 def current_identity() -> dict | None:
-    """当前请求的身份；未启用鉴权或不在请求上下文里时返回 None。"""
-    if not has_app_context():
-        return None
-    return getattr(g, "identity", None)
+    """当前请求或后台任务模拟身份的身份对象。"""
+    ctx_stack = getattr(_CONTEXT_LOCAL, "stack", None)
+    if ctx_stack:
+        return ctx_stack[-1]
+    if has_app_context():
+        return getattr(g, "identity", None)
+    return None
+
+
+_CONTEXT_LOCAL = threading.local()
+
+
+@contextmanager
+def use_identity(identity: dict | None):
+    """在后台 worker 线程里临时绑定提交者的身份与权限快照。"""
+    stack = getattr(_CONTEXT_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _CONTEXT_LOCAL.stack = stack
+    stack.append(identity)
+    try:
+        yield
+    finally:
+        stack.pop()
+        if not stack:
+            _CONTEXT_LOCAL.cache = {}
+
+
+def _cache_scope_value() -> dict:
+    """请求或模拟身份作用域内共享账号表/范围缓存，消除 N+1 SQLite 查询。"""
+    if has_app_context() and has_request_context() and not getattr(_CONTEXT_LOCAL, "stack", None):
+        store = getattr(g, "_access_scope_cache", None)
+        if store is None:
+            store = {}
+            g._access_scope_cache = store
+        return store
+    store = getattr(_CONTEXT_LOCAL, "cache", None)
+    if store is None:
+        store = {}
+        _CONTEXT_LOCAL.cache = store
+    return store
 
 
 def scope_entries() -> list[str]:
@@ -195,7 +234,7 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
         "/api/v2/accounts", "/api/v2/credentials", "/api/v2/tencent",
         "/accounts/slots", "/interactiveLogin", "/login", "/loginPrepare",
         "/loginVerify", "/uploadCookie", "/downloadCookie", "/deleteAccount",
-        "/getValidAccounts", "/patrol", "/verify", "/updateUserinfo",
+        "/getValidAccounts", "/patrol", "/updateUserinfo",
         "/api/v2/douyin/official",
         "/api/v2/tasks/accounts", "/api/v2/publish-checks",
     ), (runtime_config.PERM_ACCOUNT_MANAGE,)),
@@ -275,7 +314,7 @@ _ROUTE_POLICIES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...]], 
         "/api/v2/stats", "/api/v2/jobs", "/jobs", "/publish-records",
         "/api/v2/dashboard", "/api/v2/roi", "/api/v2/publish",
         "/api/v2/campaigns",
-        "/report/weekly",
+        "/report/weekly", "/verify",
     ), (runtime_config.PERM_PUBLISH_EXECUTE,)),
 
     # 异步任务本身由所属人隔离；路由层只要求拥有一个生产业务权限。
@@ -369,8 +408,15 @@ def _base_dir() -> Path:
 
 
 def _account_table() -> list[dict]:
-    """账号表的最小视图：id / 平台 / 名称 / Cookie 文件名。"""
-    path = _base_dir() / "db" / "database.db"
+    """账号表的最小视图：id / 平台 / 名称 / Cookie 文件名（请求内缓存）。"""
+    cache = _cache_scope_value()
+    base = _base_dir()
+    if cache.get("base") != base:
+        cache.clear()
+        cache["base"] = base
+    if "account_table" in cache:
+        return cache["account_table"]
+    path = base / "db" / "database.db"
     if not path.is_file():
         return []
     try:
@@ -380,7 +426,9 @@ def _account_table() -> list[dict]:
             ).fetchall()
     except Exception:
         return []
-    return [dict(row) for row in rows]
+    result = [dict(row) for row in rows]
+    cache["account_table"] = result
+    return result
 
 
 def _allowed() -> tuple[set[str], set[str], set[str]] | None:
@@ -390,6 +438,15 @@ def _allowed() -> tuple[set[str], set[str], set[str]] | None:
     令牌里的 scope 可以写账号 id，也可以写账号名或 Cookie 文件名，这里统一
     展开成三套标识，便于按任意一种标识过滤数据。
     """
+    cache = _cache_scope_value()
+    if "allowed" in cache:
+        return cache["allowed"]
+    value = _compute_allowed()
+    cache["allowed"] = value
+    return value
+
+
+def _compute_allowed():
     identity = current_identity()
     if identity is None:
         return None
@@ -658,34 +715,50 @@ def _resolve_account_refs(refs: Sequence[Any]) -> list[dict]:
 
 
 def out_of_scope_account_refs(refs: Sequence[Any]) -> list[str]:
-    """Return account references that are unknown or outside the token scope."""
+    """Return account references that are unknown or outside the token scope（单次内存索引 O(1)）。"""
     if unrestricted():
         return []
     if isinstance(refs, str):
         text = refs.strip()
-        if text.startswith("["):
+        if text.startswith('['):
             try:
                 parsed = json.loads(text)
             except (TypeError, ValueError):
                 parsed = []
             refs = parsed if isinstance(parsed, list) else []
         else:
-            refs = [part.strip() for part in text.replace("，", ",").split(",")]
+            refs = [part.strip() for part in text.replace('，', ',').split(',')]
+    index: dict[str, dict] = {}
+    for row in _account_table():
+        row_id = str(row.get('id') or '')
+        row_name = str(row.get('userName') or '').strip()
+        row_file = str(row.get('filePath') or '').strip()
+        for key in (row_id, row_name, row_file, Path(row_file).name if row_file else ''):
+            if key and key not in index:
+                index[key] = row
+    allowed = _allowed()
+    unrestricted_scope = allowed is None
+    ids, names, files = allowed if allowed is not None else (set(), set(), set())
     outside: list[str] = []
     for ref in refs or []:
-        value = str(ref or "").strip()
+        value = str(ref or '').strip()
         if not value:
             continue
-        targets = _resolve_account_refs([value])
-        allowed = bool(targets) and all(
-            account_in_scope(
-                account_id=target.get("id"),
-                account_name=str(target.get("userName") or ""),
-                cookie_file=str(target.get("filePath") or ""),
-            )
-            for target in targets
-        )
-        if not allowed:
+        target = index.get(value)
+        ok = False
+        if target is not None:
+            if unrestricted_scope:
+                ok = True
+            else:
+                row_id = str(target.get('id') or '')
+                row_name = str(target.get('userName') or '').strip()
+                row_file = str(target.get('filePath') or '').strip()
+                ok = (
+                    (row_id and row_id in ids)
+                    or (row_name and row_name in names)
+                    or (row_file and (row_file in files or Path(row_file).name in files))
+                )
+        if not ok and value not in outside:
             outside.append(value)
     return outside
 

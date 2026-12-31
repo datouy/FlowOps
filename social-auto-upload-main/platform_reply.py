@@ -16,7 +16,7 @@ from loguru import logger
 from conf import BASE_DIR
 from db_utils import connect
 import account_safety
-from utils.account_serial import account_key, account_lease
+from utils.account_serial import account_lease
 from utils.credential_crypto import resolve_credential_path
 from utils.account_browser import open_persistent_account_context_sync
 
@@ -71,10 +71,8 @@ def _serial_lease(account):
     绝不无限等待——把私信回复卡死比失败更糟。
     """
     payload = account or {}
-    key = account_key(
-        payload.get("type"), payload.get("userName"),
-        payload.get("id"), payload.get("filePath"),
-    )
+    from utils.account_serial import account_lock_key
+    key = account_lock_key(payload.get("type"), payload)
     with account_lease(key, timeout=_lease_timeout()):
         yield
 

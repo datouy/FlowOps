@@ -59,7 +59,7 @@ from utils.proxy_pool import (
     save_proxy_pool,
     shared_proxy_warnings,
 )
-from utils.account_serial import account_key
+from utils.account_serial import account_lock_key
 from interactive_login import PLATFORM_LOGIN_TARGETS, interactive_login_manager
 from myUtils.login import (get_tencent_cookie, douyin_cookie_gen, get_ks_cookie,
                            xiaohongshu_cookie_gen, weibo_cookie_gen_sse, baijiahao_cookie_gen_sse)
@@ -203,6 +203,16 @@ def _guard_access_token():
     后面的接口可以按角色和范围做细粒度控制。
     """
     g._metrics_started = time.monotonic()
+    if (
+        runtime_config.zero_auth_configured()
+        and request.headers.get("Host")
+        and not runtime_config.is_loopback_request_host(request.headers.get("Host", ""))
+    ):
+        return jsonify({
+            "code": 403,
+            "msg": "本机免登录模式仅允许回环地址访问；局域网访问请配置访问令牌",
+            "data": None,
+        }), 403
     if request.method == "OPTIONS":
         return None
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
@@ -1499,10 +1509,7 @@ async def api_v2_account_check(account_id: int):
         [(
             item["platform"]["type"],
             item["cookie"]["name"],
-            account_key(
-                item["platform"]["type"], item.get("name"), item.get("id"),
-                item["cookie"]["name"],
-            ),
+            account_lock_key(item["platform"]["type"], item),
         )],
         max_concurrent=1,
     )
@@ -1862,10 +1869,7 @@ async def _api_v2_accounts_check_all_sync():
             [(
                 item["platform"]["type"],
                 item["cookie"]["name"],
-                account_key(
-                    item["platform"]["type"], item.get("name"), item.get("id"),
-                    item["cookie"]["name"],
-                ),
+                account_lock_key(item["platform"]["type"], item),
             )],
             max_concurrent=1,
         )
@@ -2440,10 +2444,7 @@ async def getValidAccounts():
                 index,
                 account["platform"]["type"],
                 account["cookie"]["name"],
-                account_key(
-                    account["platform"]["type"], account.get("name"),
-                    account.get("id"), account["cookie"]["name"],
-                ),
+                account_lock_key(account["platform"]["type"], account),
             ))
 
         alive_flags = await check_cookies_concurrently(
@@ -2734,6 +2735,13 @@ def _verify_request_payload(item):
 
 @app.route('/verify/pending', methods=['GET'])
 def verify_pending():
+    denied = access_scope.require_any_permission(
+        runtime_config.PERM_PUBLISH_EXECUTE, runtime_config.PERM_ACCOUNT_MANAGE,
+        message="当前身份没有处理发布验证码的权限",
+    )
+    if denied is not None:
+        return denied
+
     pending = verify_codes.latest_pending()
     return jsonify({
         'code': 200,
@@ -2744,6 +2752,13 @@ def verify_pending():
 
 @app.route('/verify/submit', methods=['POST'])
 def verify_submit_code():
+    denied = access_scope.require_any_permission(
+        runtime_config.PERM_PUBLISH_EXECUTE, runtime_config.PERM_ACCOUNT_MANAGE,
+        message="当前身份没有处理发布验证码的权限",
+    )
+    if denied is not None:
+        return denied
+
     payload = request.get_json(silent=True) or {}
     request_id = str(payload.get('request_id') or '').strip()
     code = str(payload.get('code') or '').strip()
@@ -2759,6 +2774,13 @@ def verify_submit_code():
 
 @app.route('/verify/resend', methods=['POST'])
 def verify_resend_code():
+    denied = access_scope.require_any_permission(
+        runtime_config.PERM_PUBLISH_EXECUTE, runtime_config.PERM_ACCOUNT_MANAGE,
+        message="当前身份没有处理发布验证码的权限",
+    )
+    if denied is not None:
+        return denied
+
     payload = request.get_json(silent=True) or {}
     request_id = str(payload.get('request_id') or '').strip()
     if not request_id:
@@ -3541,7 +3563,14 @@ def _apply_comment_action(comment_id: int, action: str, text: str = ""):
         logger.warning("评论操作异常: {}", exc)
         return jsonify({'code': 500, 'msg': f"评论操作失败：{str(exc)[:200]}"}), 500
 
-    # 回写操作状态，前端据此渲染按钮开关态。
+    if result.get('verified') is not True:
+        return jsonify({
+            'code': 502,
+            'msg': '平台状态未确认变更，未写入本地已回复/已删除标记，请到平台后台核对',
+            'data': result,
+        }), 502
+
+    # 只有适配器明确回传 verified=True（动作后已回读确认）才回写操作状态。
     now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     updates: dict = {}
     if action == comment_ops.ACTION_LIKE:
@@ -3725,7 +3754,10 @@ def api_maintenance_run():
 
 @app.route('/ai/pack/status/<int:job_id>', methods=['GET'])
 def ai_pack_status(job_id):
-    result = ai_pack_jobs.status(job_id)
+    identity = getattr(g, 'identity', None) or {}
+    is_admin = str(identity.get('role') or '') == 'admin'
+    caller = str(identity.get('user') or 'local')
+    result = ai_pack_jobs.status(job_id, caller=caller, is_admin=is_admin)
     if not result:
         return jsonify({'code': 404, 'data': None, 'msg': 'job not found'}), 404
     return jsonify({'code': 200, 'data': result, 'msg': None}), 200
@@ -4504,54 +4536,47 @@ def _background_disabled() -> bool:
     return raw in ("1", "on", "true", "yes")
 
 
+def _start_fast_poll_safe():
+    import douyin_fast_poll
+    douyin_fast_poll.start_fast_poll()
+
+
+def _start_comment_loop_safe():
+    import comment_sync
+    comment_sync.start_comment_loop()
+
+
 def _start_background_tasks() -> None:
+    """按进程角色启动后台任务：Executor 拥有平台浏览器动作；Web 只跑纯 DB 维护。"""
     if _background_disabled():
-        logger.warning(
-            "FLOWOPS_DISABLE_BACKGROUND=1：本次只启动 Web，"
-            "发布调度/私信同步/数据回流均不会自动运行"
-        )
+        logger.warning("FLOWOPS_DISABLE_BACKGROUND=1：本次只启动 Web，后台任务均不会自动运行")
         return
 
     role = publish_jobs.process_role()
     owns_publish_runtime = role in ("all", "executor")
-    if owns_publish_runtime:
-        publish_jobs.backfill_scheduled_items()
-        publish_jobs.recover_pending_jobs()
+    if not owns_publish_runtime:
+        logger.info("FLOWOPS_PROCESS_ROLE=web：平台浏览器类后台任务全部交由独立 executor 运行")
+        try:
+            import maintenance
+            runtime_guard.register("maintenance", description="DB/存储维护", interval=24 * 3600, launcher=maintenance._restart)
+            maintenance.start()
+        except Exception:
+            logger.exception("数据维护线程启动失败")
+        runtime_guard.start_watchdog()
+        return
 
-        runtime_guard.register(
-            "publish-dispatcher", description="跨进程待发布任务分发",
-            interval=10, launcher=publish_jobs.restart_publish_runtime,
-        )
-        runtime_guard.register(
-            "publish-scheduler", description="发布调度扫描（本地定时触发器）",
-            interval=20, launcher=publish_jobs.restart_publish_runtime,
-        )
-        runtime_guard.register(
-            "publish-tracker", description="发布后状态追踪与回填",
-            interval=60, launcher=publish_jobs.restart_publish_runtime,
-        )
-        runtime_guard.register(
-            "account-patrol", description="账号登录态巡检",
-            interval=12 * 3600, launcher=publish_jobs.restart_patrol,
-        )
-        runtime_guard.register(
-            "account-keeper", description="账号会话保活触达",
-            interval=1800, launcher=publish_jobs.restart_keeper,
-        )
-    else:
-        logger.info(
-            "FLOWOPS_PROCESS_ROLE=web：发布 worker/调度/追踪由独立 executor 提供"
-        )
-    runtime_guard.register(
-        "stats-reflow", description="作品数据回流",
-        interval=24 * 3600, launcher=stats_reflow.restart_stats_loop,
-    )
-    runtime_guard.register(
-        "comment-sync", description="评论自动同步",
-        interval=900, launcher=_restart_comment_sync,
-    )
-    # 私信同步的循环在"没到点"时最多只等 5-10 秒就回到循环顶部打心跳，所以
-    # 心跳很密；interval 设大是为了容忍单轮 run_sync 扫多个账号花掉的时间。
+    publish_jobs.backfill_scheduled_items()
+    publish_jobs.recover_pending_jobs()
+    for name, desc, interval, launcher in (
+        ("publish-dispatcher", "跨进程待发布任务分发", 10, publish_jobs.restart_publish_runtime),
+        ("publish-scheduler", "发布调度扫描（本地定时触发器）", 20, publish_jobs.restart_publish_runtime),
+        ("publish-tracker", "发布后状态追踪与回填", 60, publish_jobs.restart_publish_runtime),
+        ("account-patrol", "账号登录态巡检", 12 * 3600, publish_jobs.restart_patrol),
+        ("account-keeper", "账号会话保活触达", 1800, publish_jobs.restart_keeper),
+        ("stats-reflow", "作品数据回流", 24 * 3600, stats_reflow.restart_stats_loop),
+        ("comment-sync", "评论自动同步", 900, _restart_comment_sync),
+    ):
+        runtime_guard.register(name, description=desc, interval=interval, launcher=launcher)
     for dm_module, dm_label in (
         (douyin_dm_sync, "抖音"),
         (xiaohongshu_dm_sync, "小红书"),
@@ -4564,46 +4589,23 @@ def _start_background_tasks() -> None:
             launcher=dm_module.restart_background,
         )
 
-    if owns_publish_runtime:
-        publish_jobs.start_publish_runtime()
-    try:
-        publish_jobs.start_keeper()
-    except Exception:
-        logger.exception("会话保活启动失败")
-    try:
-        import douyin_fast_poll
-
-        douyin_fast_poll.start_fast_poll()
-    except Exception:
-        logger.exception("私信快轮询启动失败")
-    try:
-        task_jobs.start_runtime()
-    except Exception:
-        logger.exception("异步任务队列启动失败")
-    try:
-        ai_pack_jobs.start_runtime()
-    except Exception:
-        logger.exception("AI 内容包队列启动失败")
-    try:
-        import maintenance
-
-        maintenance.start()
-    except Exception:
-        logger.exception("数据维护线程启动失败")
-    if owns_publish_runtime:
-        start_patrol()
-    stats_reflow.start_stats_loop(24)
-    douyin_dm_sync.start_background()
-    xiaohongshu_dm_sync.start_background()
-    channels_dm_sync.start_background()
-    try:
-        import comment_sync
-
-        comment_sync.start_comment_loop()
-    except Exception:
-        logger.exception("评论自动同步启动失败")
-
-    # 所有后台任务都起来之后再开看门狗，避免启动阶段的正常空窗被判成卡死。
+    publish_jobs.start_publish_runtime()
+    for label, starter in (
+        ("会话保活", publish_jobs.start_keeper),
+        ("抖音快轮询", _start_fast_poll_safe),
+        ("异步任务队列", task_jobs.start_runtime),
+        ("AI 内容包队列", ai_pack_jobs.start_runtime),
+        ("账号巡检", start_patrol),
+        ("数据回流", lambda: stats_reflow.start_stats_loop(24)),
+        ("抖音私信同步", douyin_dm_sync.start_background),
+        ("小红书私信同步", xiaohongshu_dm_sync.start_background),
+        ("视频号私信同步", channels_dm_sync.start_background),
+        ("评论自动同步", _start_comment_loop_safe),
+    ):
+        try:
+            starter()
+        except Exception:
+            logger.exception(f"{label}启动失败")
     runtime_guard.start_watchdog()
 
 

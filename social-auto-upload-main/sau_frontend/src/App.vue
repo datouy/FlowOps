@@ -260,6 +260,7 @@
       <el-button type="primary" :loading="checking" @click="submitPasswordChange">保存并重新登录</el-button>
     </template>
   </el-dialog>
+  <VerifyCodeDialog :enabled="accessReady" />
   </el-config-provider>
 </template>
 
@@ -287,6 +288,7 @@ import {
   User,
 } from '@element-plus/icons-vue'
 import CommandPalette from '@/components/CommandPalette.vue'
+import VerifyCodeDialog from '@/components/VerifyCodeDialog.vue'
 
 const route = useRoute()
 const router = useRouter()

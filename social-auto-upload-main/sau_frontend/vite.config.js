@@ -1,12 +1,17 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 import { resolve } from 'path'
+import { fileURLToPath } from 'node:url'
+
+const configDir = fileURLToPath(new URL('.', import.meta.url))
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, configDir, '')
+  return {
   plugins: [
     vue(),
     // Element Plus 按需引入：只打包用到的组件和样式。
@@ -26,7 +31,7 @@ export default defineConfig({
   ],
   resolve: {
     alias: {
-      '@': resolve(__dirname, 'src'),
+      '@': resolve(configDir, 'src'),
     },
   },
   css: {
@@ -37,8 +42,8 @@ export default defineConfig({
     }
   },
   server: {
-    // 局域网同事通过本机 IP 访问，Vite 继续把 API 请求代理到回环地址上的后端。
-    host: '0.0.0.0',
+    // 默认只监听本机回环；确需局域网访问时显式设置 VITE_HOST=0.0.0.0 并开启后端鉴权。
+    host: env.VITE_HOST || process.env.VITE_HOST || '127.0.0.1',
     port: 5173,
     open: true,
     proxy: {
@@ -61,5 +66,6 @@ export default defineConfig({
         }
       }
     }
+  }
   }
 })

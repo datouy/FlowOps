@@ -16,12 +16,13 @@ export function deliveryText(status) {
     ready: '待发送',
     pending: '发送中',
     failed: '失败',
+    uncertain: '待确认是否送达',
     received: '已接收',
   }[status] || status || ''
 }
 
 export function deliveryTagType(status) {
-  return { sent: 'success', ready: 'warning', pending: 'info', failed: 'danger' }[status] || 'info'
+  return { sent: 'success', ready: 'warning', pending: 'info', failed: 'danger', uncertain: 'warning' }[status] || 'info'
 }
 
 export function avatarText(name) {

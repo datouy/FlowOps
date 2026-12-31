@@ -39,7 +39,7 @@ from loguru import logger
 
 from conf import BASE_DIR
 from db_utils import connect
-from utils.account_serial import account_key, account_serial
+from utils.account_serial import account_lock_key, account_serial
 
 SCHEMA_LOCK = threading.Lock()
 _INITIALIZED: set[str] = set()
@@ -509,7 +509,7 @@ def run_publish_check(account_id: int, *, base_dir: str | Path | None = None) ->
     platform = int(account.get("type") or 0)
     started = time.monotonic()
     lease = account_serial(
-        account_key(platform, account.get("userName"), account_id, account.get("filePath")),
+        account_lock_key(platform, account),
         timeout=240.0,
     )
     try:
