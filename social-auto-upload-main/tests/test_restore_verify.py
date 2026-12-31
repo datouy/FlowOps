@@ -47,6 +47,8 @@ def test_restore_verifier_checks_tables_users_and_tasks(tmp_path):
         "CREATE TABLE webhook_subscriptions (id INTEGER PRIMARY KEY)",
         "CREATE TABLE webhook_outbox (id INTEGER PRIMARY KEY)",
     ])
+    _create_db(source / "db" / "async_tasks.db", ["CREATE TABLE async_task_jobs (id TEXT PRIMARY KEY, status TEXT)"])
+    _create_db(source / "db" / "account_leases.db", ["CREATE TABLE account_leases (account_key TEXT PRIMARY KEY, lease_until REAL DEFAULT 0)"])
     (source / "cookiesFile").mkdir(parents=True)
     (source / "cookiesFile" / "dy.enc").write_bytes(b"encrypted")
     env_file = tmp_path / "source" / ".env.deploy"

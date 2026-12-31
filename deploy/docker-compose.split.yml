@@ -12,6 +12,7 @@ services:
   yunce:
     environment:
       TZ: Asia/Shanghai
+      FLOWOPS_SHARED_BROWSER: ${FLOWOPS_SHARED_BROWSER:-0}
       FLOWOPS_PROCESS_ROLE: web
       FLOWOPS_LOG_DIR: /app/logs/web
 
@@ -28,9 +29,11 @@ services:
       - ./data/cookiesFile:/app/cookiesFile
       - ./data/videoFile:/app/videoFile
       - ./data/uploadFile:/app/uploadFile
+      - ./data/dm_media:/app/dm_media
       - ./data/logs:/app/logs
     environment:
       TZ: Asia/Shanghai
+      FLOWOPS_SHARED_BROWSER: ${FLOWOPS_SHARED_BROWSER:-0}
       FLOWOPS_PROCESS_ROLE: executor
       FLOWOPS_LOG_DIR: /app/logs/executor
     shm_size: "1gb"

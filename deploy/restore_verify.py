@@ -13,12 +13,14 @@ from pathlib import Path
 
 DATABASES = (
     "database.db", "publish_jobs.db", "ops_center.db", "ai_pack_jobs.db",
-    "event_bus.db",
+    "event_bus.db", "async_tasks.db", "account_leases.db",
 )
 REQUIRED_TABLES = {
     "database.db": {"user_info", "file_records", "users", "sessions", "audit_logs"},
     "publish_jobs.db": {"jobs", "publish_items", "publish_executors", "job_events"},
     "event_bus.db": {"webhook_subscriptions", "webhook_outbox"},
+    "async_tasks.db": {"async_task_jobs"},
+    "account_leases.db": {"account_leases"},
 }
 REQUIRED_ENV_KEYS = {"YUNCE_HOST", "YUNCE_PORT", "YUNCE_ACCESS_TOKEN"}
 
@@ -113,6 +115,28 @@ def verify_data_dir(root: Path) -> dict:
         except sqlite3.Error as exc:
             issues.append(f"任务数量检查失败：{exc}")
 
+    verify_db = found.get("publish_jobs.db")
+    if verify_db is not None:
+        try:
+            if "verify_requests" in _tables(verify_db):
+                databases["publish_jobs.db"]["verifyRequests"] = _scalar(
+                    verify_db, "SELECT COUNT(*) FROM verify_requests WHERE status='pending'"
+                )
+        except sqlite3.Error:
+            pass
+
+    dm_media_dir = root / "data" / "dm_media"
+    if not dm_media_dir.is_dir():
+        dm_media_dir = root / "dm_media"
+    if dm_media_dir.is_dir():
+        files = [p for p in dm_media_dir.rglob("*") if p.is_file()]
+        result_dm = {
+            "files": len(files),
+            "bytes": sum(p.stat().st_size for p in files),
+        }
+    else:
+        result_dm = {"files": 0, "bytes": 0}
+
     env_file = _find_env(root)
     env_keys: set[str] = set()
     if env_file is None:
@@ -137,6 +161,7 @@ def verify_data_dir(root: Path) -> dict:
         "envFile": str(env_file.relative_to(root)) if env_file else "",
         "envKeys": sorted(env_keys),
         "credentialFiles": len(cookie_files),
+        "dmMedia": result_dm,
         "issues": issues,
         "warnings": warnings,
     }

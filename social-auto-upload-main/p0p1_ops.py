@@ -47,6 +47,8 @@ def _ensure_post_schema(conn) -> None:
     for name, ddl in (
         ("scheduled_at", "TEXT DEFAULT ''"),
         ("updated_at", "DATETIME"),
+        ("files", "TEXT DEFAULT ''"),
+        ("content_type", "TEXT DEFAULT ''"),
     ):
         if name not in variant_cols:
             conn.execute(f"ALTER TABLE content_variants ADD COLUMN {name} {ddl}")
@@ -479,6 +481,8 @@ def register(app):
         for variant in variants:
             variant["platform"] = normalize_platform_key(variant.get("platform"))
             variant["tags"] = _normalize_tags(_json_value(variant.get("tags"), []))
+            variant["files"] = _json_value(variant.get("files"), []) if variant.get("files") else []
+            variant["contentType"] = variant.get("content_type") or ""
         with publish_jobs.get_conn() as c:
             _ensure_jobs_content_link(c)
             jobs = [dict(item) for item in c.execute(
@@ -511,17 +515,22 @@ def register(app):
             if not isinstance(value, dict) or not platform:
                 continue
             platform = normalize_platform_key(platform)
+            v_files = value.get("files")
+            files_json = json.dumps(v_files, ensure_ascii=False) if isinstance(v_files, list) else ""
+            ctype = str(value.get("contentType") or value.get("content_type") or "").strip().lower()
             conn.execute("""INSERT INTO content_variants
-                (content_id, platform, title, body, tags, status, scheduled_at, updated_at)
-                VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                (content_id, platform, title, body, tags, status, scheduled_at, files, content_type, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
                 ON CONFLICT(content_id, platform) DO UPDATE SET
                 title=excluded.title, body=excluded.body, tags=excluded.tags,
-                scheduled_at=excluded.scheduled_at, updated_at=CURRENT_TIMESTAMP""",
+                scheduled_at=excluded.scheduled_at, files=excluded.files,
+                content_type=excluded.content_type, updated_at=CURRENT_TIMESTAMP""",
                 (cid, platform, str(value.get("title") or ""),
                  str(value.get("body") or ""),
                  json.dumps(_normalize_tags(value.get("tags")), ensure_ascii=False),
                  str(value.get("status") or "draft"),
-                 str(value.get("scheduledAt") or value.get("scheduled_at") or "")))
+                 str(value.get("scheduledAt") or value.get("scheduled_at") or ""),
+                 files_json, ctype))
 
     @app.route('/api/v2/posts', methods=['GET', 'POST'])
     def posts():
@@ -1012,8 +1021,31 @@ def register(app):
                            + ", ".join(outside[:5]),
                     "data": None,
                 }), 403
-        files = _json_value(dict(content).get("files"), [])
-        content_type = _infer_content_type(files)
+        base_files = _json_value(dict(content).get('files'), [])
+        global_ctype = str(payload.get('contentType') or '').strip().lower()
+        from myUtils.platform_registry import supports_article, supports_image_text
+        video_exts = ('.mp4', '.mov', '.m4v', '.avi', '.mkv', '.flv', '.webm')
+
+        def _validate_variant_media(ptype: int, plat: str, ctype: str, files: list, is_draft: bool) -> str:
+            if ctype not in ('video', 'image-text', 'article'):
+                return f'{plat} 不支持的内容类型：{ctype}'
+            if ctype == 'image-text' and not supports_image_text(ptype):
+                return f'{plat} 不支持图文发布，请改用视频或调整素材'
+            if ctype == 'article' and not supports_article(ptype):
+                return f'{plat} 不支持长文发布'
+            if not files and ctype != 'article':
+                return f'{plat} 未选择素材文件'
+            videos = [f for f in files if str(f).lower().endswith(video_exts)]
+            images = [f for f in files if not str(f).lower().endswith(video_exts)]
+            if ctype == 'video':
+                if videos and images:
+                    return f'{plat} 发布类型为视频，但素材里混有图片（{len(videos)} 个视频 + {len(images)} 张图），请按平台分开素材或改为图文'
+                if len(videos) > 1:
+                    return f'{plat} 单个视频任务只能包含 1 个视频文件（当前 {len(videos)} 个）'
+            elif ctype == 'image-text' and videos:
+                return f'{plat} 发布类型为图文，不能包含视频文件，请移除视频或改为视频发布'
+            return ''
+
         job_ids = []
         for v, plat, ptype in prepared_variants:
             accounts = account_map.get(plat) or account_map.get(str(ptype)) or []
@@ -1021,25 +1053,41 @@ def register(app):
                 continue
             override = override_map.get(plat) if isinstance(override_map, dict) else None
             override = override if isinstance(override, dict) else {}
-            tags = v.get("tags") or []
+            tags = v.get('tags') or []
             tags = _normalize_tags(_json_value(tags, []) if isinstance(tags, str) else tags)
-            if override.get("tags") is not None:
-                tags = _normalize_tags(override.get("tags"))
-            variant_title = str(override.get("title") or v.get("title") or dict(content).get("title") or "")
-            variant_body = str(override.get("body") or v.get("body") or "")
+            if override.get('tags') is not None:
+                tags = _normalize_tags(override.get('tags'))
+            variant_title = str(override.get('title') or v.get('title') or dict(content).get('title') or '')
+            variant_body = str(override.get('body') or v.get('body') or '')
             scheduled_at = _scheduled_at_for_platform(ptype, override, global_scheduled_at)
+            # 平台素材覆盖优先级：override.files > variant.files > content.files
+            v_files_raw = v.get('files')
+            v_files = _json_value(v_files_raw, []) if isinstance(v_files_raw, str) else (v_files_raw or [])
+            if not isinstance(v_files, list):
+                v_files = []
+            variant_files = override.get('files') if isinstance(override.get('files'), list) else (v_files or base_files)
+            content_type_val = str(
+                override.get('contentType') or override.get('content_type')
+                or v.get('content_type') or global_ctype or _infer_content_type(variant_files)
+            ).strip().lower()
+            is_draft_val = bool(override.get('isDraft') if 'isDraft' in override else payload.get('isDraft', False))
+            media_error = _validate_variant_media(ptype, plat, content_type_val, variant_files, is_draft_val)
+            if media_error:
+                return jsonify({'code': 400, 'msg': media_error, 'data': None}), 400
             extra = {
-                "desc": variant_body,
-                "contentType": content_type,
-                "contentId": cid,
+                'desc': variant_body,
+                'contentType': content_type_val,
+                'contentId': cid,
+                'isDraft': is_draft_val,
             }
-            if scheduled_at:
-                extra.update({"enableTimer": True, "scheduledAt": scheduled_at})
+            if scheduled_at and not is_draft_val:
+                extra.update({'enableTimer': True, 'scheduledAt': scheduled_at})
             jid = publish_jobs.enqueue_job(
                 ptype, variant_title,
-                tags, files if isinstance(files, list) else [], accounts,
+                tags, variant_files, accounts,
                 extra,
                 review_required=review_required)
+
             with publish_jobs.get_conn() as job_conn:
                 _ensure_jobs_content_link(job_conn)
                 job_conn.execute("UPDATE jobs SET content_id=? WHERE id=?", (cid, int(jid)))
@@ -1047,12 +1095,12 @@ def register(app):
                 _ensure_post_schema(c)
                 c.execute(
                     "UPDATE content_variants SET title=?, body=?, tags=?, status=?, "
-                    "scheduled_at=?, updated_at=CURRENT_TIMESTAMP "
+                    "scheduled_at=?, files=?, content_type=?, updated_at=CURRENT_TIMESTAMP "
                     "WHERE content_id=? AND platform=?",
                     (variant_title, variant_body,
                      json.dumps(tags, ensure_ascii=False),
                      "pending_review" if review_required else ("scheduled" if scheduled_at else "pending"),
-                     scheduled_at, cid, v.get("platform")),
+                     scheduled_at, json.dumps(variant_files, ensure_ascii=False), content_type_val, cid, v.get("platform")),
                 )
             job_ids.append({"platform": plat, "jobId": jid})
         with connect(db, timeout=15) as c:

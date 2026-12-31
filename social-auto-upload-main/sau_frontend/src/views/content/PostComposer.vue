@@ -25,6 +25,17 @@
           <el-input id="post-tags" v-model="draft.tagsText" placeholder="旅行，周末出发，目的地" />
         </section>
 
+        <section class="editor-block editor-block--compact">
+          <div class="publish-options">
+            <span class="field-label" style="margin:0">发布类型</span>
+            <el-radio-group v-model="draft.contentType" aria-label="发布类型">
+              <el-radio-button value="video">视频</el-radio-button>
+              <el-radio-button value="image-text">图文</el-radio-button>
+            </el-radio-group>
+            <el-switch v-model="draft.isDraft" active-text="仅保存为平台草稿" />
+          </div>
+        </section>
+
         <section class="editor-block">
           <div class="block-heading">
             <span>素材</span>
@@ -138,8 +149,36 @@
                 />
                 <el-input
                   v-model="overrides[activePlatform].tagsText"
-                  :placeholder="`平台话题，最多 ${tagsLimitFor(activePlatform)} 个`"
+                  :placeholder="'平台话题，最多 ' + tagsLimitFor(activePlatform) + ' 个'"
                 />
+                <div class="publish-options">
+                  <el-select v-model="overrides[activePlatform].contentType" style="width: 150px" placeholder="发布类型">
+                    <el-option label="跟随主类型" value="" />
+                    <el-option label="视频" value="video" />
+                    <el-option label="图文" value="image-text" />
+                  </el-select>
+                  <el-checkbox
+                    :model-value="overrides[activePlatform].customFiles"
+                    @change="togglePlatformFiles(activePlatform, $event)"
+                  >独立素材</el-checkbox>
+                </div>
+                <div v-if="overrides[activePlatform].customFiles" class="platform-files-box">
+                  <el-select
+                    v-model="overrides[activePlatform].files"
+                    multiple
+                    filterable
+                    collapse-tags
+                    placeholder="选择该平台专用素材"
+                    style="width: 100%"
+                  >
+                    <el-option
+                      v-for="material in materials"
+                      :key="material.file_path || material.filename"
+                      :label="material.filename"
+                      :value="material.file_path || material.filename"
+                    />
+                  </el-select>
+                </div>
               </template>
               <el-date-picker
                 v-if="hasOverride(activePlatform) && platformAllowsTimer(activePlatform)"
@@ -233,7 +272,8 @@ const platforms = computed(() => platformCatalog.value.map(item => ({
   supportsTimer: item.supportsTimer,
   titleMaxLength: item.titleMaxLength,
   descMaxLength: item.descMaxLength,
-  tagsMax: item.tagsMax
+  tagsMax: item.tagsMax,
+  supportsImageText: item.supportsImageText
 })))
 
 const fileInput = ref(null)
@@ -252,6 +292,8 @@ const draft = reactive({
   body: '',
   tagsText: '',
   files: [],
+  contentType: 'video',
+  isDraft: false,
   reviewRequired: userStore.session.reviewMode === 'all_required' || userStore.session.role === 'cutter',
   scheduleEnabled: false,
   scheduledAt: ''
@@ -302,7 +344,11 @@ const previewVariant = computed(() => {
   return overrides[activePlatform.value]
 })
 const previewTags = computed(() => tagsFromText(previewVariant.value.tagsText))
-const previewFile = computed(() => draft.files[0] || '')
+const previewFile = computed(() => {
+  const custom = activePlatform.value && overrides[activePlatform.value]?.customFiles
+    ? overrides[activePlatform.value]?.files : null
+  return (custom && custom.length ? custom[0] : draft.files[0]) || ''
+})
 const lifecycleText = computed(() => {
   if (draft.reviewRequired) return '草稿 · 待审核 · 审核通过后发布'
   if (draft.scheduleEnabled || selectedPlatforms.value.some(item => overrides[item.key]?.scheduledAt)) return '草稿 · 已排期 · 等待到点发布'
@@ -367,10 +413,19 @@ function ensureOverride(key) {
       title: draft.title,
       body: draft.body,
       tagsText: draft.tagsText,
-      scheduledAt: ''
+      scheduledAt: '',
+      contentType: '',
+      files: [...draft.files],
+      customFiles: false
     })
   }
   return overrides[key]
+}
+
+function togglePlatformFiles(key, enabled) {
+  const item = ensureOverride(key)
+  item.customFiles = Boolean(enabled)
+  if (!Array.isArray(item.files) || !item.files.length) item.files = [...draft.files]
 }
 
 function toggleOverride(key, enabled) {
@@ -409,6 +464,7 @@ async function loadPost(id) {
   draft.title = post.title || ''
   draft.body = post.body || ''
   draft.files = post.files || []
+  draft.contentType = draft.files.some(isImage) ? 'image-text' : 'video'
   draft.reviewRequired = post.review_required !== false
   const variantList = post.variants || []
   if (variantList.length) {
@@ -423,6 +479,14 @@ async function loadPost(id) {
       overrides[key].body = variant.body || post.body || ''
       overrides[key].tagsText = (variant.tags || []).join('，')
       overrides[key].scheduledAt = variant.scheduled_at || ''
+    }
+    if (variant.contentType || (variant.files && variant.files.length)) {
+      ensureOverride(key)
+      overrides[key].contentType = variant.contentType || ''
+      if (variant.files && variant.files.length) {
+        overrides[key].customFiles = true
+        overrides[key].files = [...variant.files]
+      }
     }
     const account = accountStore.accounts.find(item => platformKey(item.platform) === key)
     if (account) selectedAccountIds.value.push(account.id)
@@ -472,34 +536,56 @@ function buildVariantPayload() {
       tags: tagsFromText(override?.tagsText ?? draft.tagsText),
       scheduledAt: platform.supportsTimer
         ? (override?.scheduledAt || (draft.scheduleEnabled ? draft.scheduledAt : ''))
-        : ''
+        : '',
+      contentType: override?.contentType || draft.contentType,
+      isDraft: Boolean(draft.isDraft),
+      files: override?.customFiles && Array.isArray(override.files) ? [...override.files] : [...draft.files]
     }
   }
   return result
 }
 
 function validate(forSubmit = false) {
-  if (!draft.title.trim()) return '请填写标题'
-  if (forSubmit && !draft.files.length) return '请选择素材'
-  if (forSubmit && !selectedAccounts.value.length) return '请选择发布账号'
-  if (forSubmit && draft.scheduleEnabled && !draft.scheduledAt) return '请选择发布时间'
+  if (!draft.title.trim()) return "请填写标题"
+  if (forSubmit && !draft.files.length) return "请选择素材"
+  if (forSubmit && !selectedAccounts.value.length) return "请选择发布账号"
+  if (forSubmit && draft.scheduleEnabled && !draft.scheduledAt && !draft.isDraft) return "请选择发布时间"
   for (const platform of selectedPlatforms.value) {
     const title = overrides[platform.key]?.title || draft.title
     const body = overrides[platform.key]?.body || draft.body
     const tagText = overrides[platform.key]?.tagsText ?? draft.tagsText
     if (String(title).length > platform.titleMaxLength) {
-      return `${platform.label}标题不能超过 ${platform.titleMaxLength} 字`
+      return platform.label + "标题不能超过 " + platform.titleMaxLength + " 字"
     }
     if (String(body).length > platform.descMaxLength) {
-      return `${platform.label}正文不能超过 ${platform.descMaxLength} 字`
+      return platform.label + "正文不能超过 " + platform.descMaxLength + " 字"
     }
     if (tagsFromText(tagText).length > platform.tagsMax) {
-      return `${platform.label}最多添加 ${platform.tagsMax} 个话题`
+      return platform.label + "最多添加 " + platform.tagsMax + " 个话题"
+    }
+    const override = overrides[platform.key]
+    const ctype = override?.contentType || draft.contentType
+    const vfiles = override?.customFiles && Array.isArray(override.files) ? override.files : draft.files
+    if (ctype === "image-text" && !platform.supportsImageText) {
+      return platform.label + "不支持图文发布，请改为视频或取消该平台选择"
+    }
+    if (forSubmit && !vfiles.length) {
+      return platform.label + "未选择素材文件"
+    }
+    const hasVideo = vfiles.some(f => !isImage(f))
+    const hasImage = vfiles.some(f => isImage(f))
+    if (ctype === "video" && hasVideo && hasImage) {
+      return platform.label + "发布类型为视频，但素材里同时包含图片和视频，请用独立素材分开或改为图文"
+    }
+    if (ctype === "video" && vfiles.filter(f => !isImage(f)).length > 1) {
+      return platform.label + "视频发布一次只能选择 1 个视频文件"
+    }
+    if (ctype === "image-text" && hasVideo) {
+      return platform.label + "图文发布不能包含视频文件"
     }
   }
-  return ''
+  return ""
 }
-
 async function persist(forSubmit = false) {
   const error = validate(forSubmit)
   if (error) {

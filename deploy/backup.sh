@@ -46,6 +46,7 @@ fi
 DATA_FILES=(db)
 [[ -d "$DATA_DIR/videoFile" ]] && DATA_FILES+=(videoFile)
 [[ -d "$DATA_DIR/uploadFile" ]] && DATA_FILES+=(uploadFile)
+[[ -d "$DATA_DIR/dm_media" ]] && DATA_FILES+=(dm_media)
 
 tar -C "$DATA_DIR" -czf "$DATA_TARGET" \
   --exclude='.master_key' \

@@ -8,6 +8,7 @@
 #   data/cookiesFile/ 各平台登录 Cookie JSON（最值钱的东西）
 #   data/videoFile/   上传的视频素材
 #   data/uploadFile/  上传的图文素材
+#   data/dm_media/    私信图片/视频/封面缓存
 #   data/cookies/     uploader 模块缓存
 #   data/logs/        loguru app.log
 #   data/douyin-cli/  抖音官方 CLI 的 OAuth 密钥与 token（敏感）
@@ -69,9 +70,11 @@ services:
       - ./data/cookiesFile:/app/cookiesFile
       - ./data/videoFile:/app/videoFile
       - ./data/uploadFile:/app/uploadFile
+      - ./data/dm_media:/app/dm_media
       - ./data/logs:/app/logs
     environment:
       TZ: Asia/Shanghai
+      FLOWOPS_SHARED_BROWSER: ${FLOWOPS_SHARED_BROWSER:-0}
       DOUYIN_CLI_BASE_URL: http://douyin-cli:8790
       DOUYIN_CLI_SERVICE_TOKEN: ${DOUYIN_CLI_SERVICE_TOKEN:-}
     # Chromium 需要足够的 /dev/shm，否则会随机崩在发布/私信同步上

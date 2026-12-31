@@ -67,6 +67,11 @@ def run_once() -> dict:
                     ).rowcount or 0)
             except Exception:
                 result["accountPatrol"] = 0
+    from utils.storage_guard import dm_media_cleanup
+    try:
+        result["dmMedia"] = dm_media_cleanup(BASE_DIR)
+    except Exception:
+        result["dmMedia"] = {"removedFiles": 0, "freedBytes": 0}
     result["storage"] = storage_overview(BASE_DIR)
     result["finishedAt"] = datetime.now().isoformat(timespec="seconds")
     return result

@@ -15,6 +15,7 @@ db/*.db-shm
 database.db
 videoFile
 uploadFile
+dm_media
 logs
 *.log
 __pycache__
